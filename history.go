@@ -34,6 +34,7 @@ func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
 
 // EnqueueTx applies the same replay rules as Enqueue within tx. Only the
 // caller commits or rolls back. Deduplication covers the job, not other writes.
+// MySQL requires READ COMMITTED or stronger to avoid dirty reads.
 // Enqueue near commit: concurrent inserts invisible to a MySQL snapshot
 // can require a row lock until the caller ends the transaction.
 func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
