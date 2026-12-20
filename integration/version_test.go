@@ -90,6 +90,17 @@ func versionedSchedule(t *testing.T, f fixture) {
 		t.Fatal("restart reset schedule", got)
 	}
 
+	// Leave only the original replica running. Its @every rule and UTC zone
+	// must both give way to the database's Shanghai calendar.
+	stop := start(t, f.node(t, "original", job))
+	missed := f.now(t).Add(-time.Minute)
+	f.setNext(t, missed)
+	eventually(t, func() bool { return f.schedule(t).next != missed.UnixMilli() })
+	stop()
+	if next := time.UnixMilli(f.schedule(t).next).In(loc); next.Hour() != 3 || next.Minute() != 0 {
+		t.Fatal("old replica did not follow the published time zone", next)
+	}
+
 	// Competing deployments include a rollback to the original rule at v5.
 	var wg sync.WaitGroup
 	for i := range 4 {
@@ -119,7 +130,7 @@ func versionedSchedule(t *testing.T, f fixture) {
 func rollingSchedule(t *testing.T, f fixture) {
 	entered := make(chan tl.Task, 4)
 	release := make(chan struct{})
-	job := tl.Job{Name: f.name, Cron: "@every 1h", RetryDelay: 25 * time.Millisecond, Handler: func(ctx context.Context, j tl.Task) error {
+	job := tl.Job{Name: f.name, Cron: "@every 1h", MaxAttempts: 2, RetryDelay: 25 * time.Millisecond, Handler: func(ctx context.Context, j tl.Task) error {
 		entered <- j
 		select {
 		case <-release:
@@ -136,6 +147,7 @@ func rollingSchedule(t *testing.T, f fixture) {
 	old := f.node(t, "old", job)
 	start(t, old)
 	newer := job
+	newer.MaxAttempts = 1 // The original replica still creates runs with its own two-attempt policy.
 	newer.ScheduleVersion = 2
 	newer.Cron = "@every 2h"
 	start(t, f.node(t, "new", newer))()

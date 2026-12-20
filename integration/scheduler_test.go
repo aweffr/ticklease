@@ -269,7 +269,12 @@ func cron(t *testing.T, f fixture) {
 }
 
 func retries(t *testing.T, f fixture) {
-	job := tl.Job{Name: f.name, MaxAttempts: 3, RetryDelay: 100 * time.Millisecond, Handler: func(ctx context.Context, task tl.Task) error {
+	// Only the producer has the original retry budget, interval and timeout.
+	// A rolling upgrade must not silently change any of them on existing runs.
+	job := tl.Job{Name: f.name, MaxAttempts: 3, RetryDelay: 100 * time.Millisecond, Timeout: 3 * time.Second, Handler: func(ctx context.Context, task tl.Task) error {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 3*time.Second {
+			return tl.Permanent(errors.New("lost stored timeout"))
+		}
 		switch string(task.Payload) {
 		case "permanent":
 			return tl.Permanent(errors.New("bad input"))
@@ -283,8 +288,9 @@ func retries(t *testing.T, f fixture) {
 		}
 		return errors.New("transient failure")
 	}}
-	s := f.node(t, "first", job)
-	start(t, s)
+	producer := f.node(t, "producer", job)
+	job.MaxAttempts, job.RetryDelay, job.Timeout = 1, time.Minute, time.Minute
+	start(t, f.node(t, "first", job))
 	start(t, f.node(t, "second", job))
 	for _, tc := range []struct {
 		key, status string
@@ -294,9 +300,9 @@ func retries(t *testing.T, f fixture) {
 		{"recover", "succeeded", []string{"failed", "failed", "succeeded"}},
 		{"exhaust", "failed", []string{"failed", "failed", "failed"}},
 	} {
-		id, err := s.Enqueue(t.Context(), tl.Request{Job: f.name, Key: tc.key, Payload: []byte(tc.key)})
+		id, err := producer.Enqueue(t.Context(), tl.Request{Job: f.name, Key: tc.key, Payload: []byte(tc.key)})
 		check(t, err)
-		finished(t, s, id, tc.status, tc.attempts...)
+		finished(t, producer, id, tc.status, tc.attempts...)
 	}
 }
 

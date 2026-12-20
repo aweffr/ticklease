@@ -131,14 +131,6 @@ func downtime(t *testing.T, f fixture) {
 	}}
 	first := f.node(t, "init", job)
 	stop := start(t, first)
-	query := "SELECT next_ms FROM tl_schedules WHERE name=?"
-	update := "UPDATE tl_schedules SET next_ms=? WHERE name=?"
-	if f.dialect == tl.Postgres {
-		query = "SELECT next_ms FROM tl_schedules WHERE name=$1"
-		update = "UPDATE tl_schedules SET next_ms=$1 WHERE name=$2"
-	}
-	var next int64
-	eventually(t, func() bool { return f.db.QueryRowContext(ctx, query, f.name).Scan(&next) == nil })
 	stop()
 	conflict := job
 	conflict.Cron = "@every 2h"
@@ -149,8 +141,7 @@ func downtime(t *testing.T, f fixture) {
 	}
 	// An outage spanning four instants. The next deadline remains on phase.
 	old := f.now(t).Truncate(time.Second).Add(-3*time.Hour - 10*time.Minute)
-	_, err := f.db.ExecContext(ctx, update, old.UnixMilli(), f.name)
-	check(t, err)
+	f.setNext(t, old)
 	s := f.node(t, "a", job)
 	start(t, s)
 	start(t, f.node(t, "b", job))
@@ -163,13 +154,11 @@ func downtime(t *testing.T, f fixture) {
 	if !task.ScheduledAt.Equal(old) {
 		t.Fatalf("got %v, want %v", task.ScheduledAt, old)
 	}
-	check(t, f.db.QueryRowContext(ctx, query, f.name).Scan(&next))
-	if next != old.Add(4*time.Hour).UnixMilli() {
+	if f.schedule(t).next != old.Add(4*time.Hour).UnixMilli() {
 		t.Fatal("misfire drift")
 	}
 	// Force another occurrence due while this one is still running.
-	_, err = f.db.ExecContext(ctx, update, f.now(t).Add(-time.Second).UnixMilli(), f.name)
-	check(t, err)
+	f.setNext(t, f.now(t).Add(-time.Second))
 	select {
 	case <-seen:
 		t.Fatal("overlap")
