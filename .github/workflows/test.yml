@@ -1,28 +1,27 @@
 name: Test and release
-
-on:
-  push:
-  pull_request:
-
+on: [push, pull_request]
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Go ${{ matrix.go }} / MySQL ${{ matrix.db.mysql }} / PostgreSQL ${{ matrix.db.postgres }}
+    name: >-
+      Go ${{ matrix.go }} /
+      MySQL ${{ matrix.db.mysql }} / PostgreSQL ${{ matrix.db.pg }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        go: ['1.25.x', 'stable']
-        # Each backend has its own test suite. Pair services to share runner setup.
-        db:
-          - {mysql: '8.0', postgres: '15'}
-          - {mysql: '8.1', postgres: '16'}
-          - {mysql: '8.2', postgres: '17'}
-          - {mysql: '8.3', postgres: '18'}
-          - {mysql: '8.4', postgres: '19'}
+        go: ['1.25.x', stable]
+        # Test one database pair normally, all supported versions for a release.
+        db: >-
+          ${{ fromJSON(
+          startsWith(github.event.head_commit.message, 'chore(release): v')
+          && '[{"mysql":"8.0","pg":"15"}, {"mysql":"8.1","pg":"16"},
+          {"mysql":"8.2","pg":"17"}, {"mysql":"8.3","pg":"18"},
+          {"mysql":"8.4","pg":"19"}]'
+          || '[{"mysql":"8.4","pg":"19"}]') }}
     services:
       mysql:
         image: mysql:${{ matrix.db.mysql }}
@@ -36,7 +35,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uticklease -ptest"
           --health-interval=5s --health-timeout=5s --health-retries=30
       postgres:
-        image: postgres:${{ matrix.db.postgres }}
+        image: postgres:${{ matrix.db.pg }}
         env:
           POSTGRES_DB: ticklease
           POSTGRES_USER: ticklease
@@ -47,6 +46,10 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=30
     env:
       GOTOOLCHAIN: local
+      TICKLEASE_EXPECT_MYSQL: ${{ matrix.db.mysql }}
+      TICKLEASE_EXPECT_POSTGRES: ${{ matrix.db.pg }}
+      MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
+      POSTGRES_DSN: postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,44 +61,26 @@ jobs:
             go.mod
             integration/go.sum
             examples/web/go.sum
-      - name: Check formatting
+      - name: Check formatting and core dependencies
         run: |
-          files="$(gofmt -l .)"
-          if [ -n "$files" ]; then echo "$files"; exit 1; fi
-      - name: Unit tests (no external modules)
-        env:
-          GOPROXY: 'off'
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then echo "$files"; exit 1; fi
+          test "$(GOPROXY=off go list -m all)" = github.com/aweffr/ticklease
+      - name: Vet and test all modules
+        shell: bash
         run: |
-          test "$(go list -m all)" = github.com/aweffr/ticklease
-          go vet ./...
-          go test -race -count=1 ./...
-      - name: MySQL and PostgreSQL integration tests
-        working-directory: integration
-        env:
-          TICKLEASE_EXPECT_MYSQL: ${{ matrix.db.mysql }}
-          TICKLEASE_EXPECT_POSTGRES: ${{ matrix.db.postgres }}
-          MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
-          POSTGRES_DSN: postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
-        run: |
-          go vet ./...
-          set -o pipefail
-          go test -race -count=1 -v ./... | tee "$RUNNER_TEMP/integration.log"
-          grep 'verified server' "$RUNNER_TEMP/integration.log" >> "$GITHUB_STEP_SUMMARY"
-      - name: Web example
-        working-directory: examples/web
-        env:
-          MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
-          POSTGRES_DSN: >-
-            postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
-        run: |
-          go vet ./...
-          go test -race -count=1 ./...
+          for module in . integration examples/web; do
+            echo "::group::$module"
+            (cd "$module" && go vet ./... && go test -race -count=1 -v ./...)
+            echo "::endgroup::"
+          done | tee "$RUNNER_TEMP/tests.log"
+          grep 'verified server' "$RUNNER_TEMP/tests.log" \
+            >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    name: Publish GitHub Release
     needs: test
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'chore(release): v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -103,34 +88,21 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Publish the tested commit and verify the public release
-        shell: bash
+      - name: Publish and verify
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          subject="$(git log -1 --format=%s)"
-          pattern='^chore\(release\): (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$'
-          if [[ ! "$subject" =~ $pattern ]]; then
-            echo "::error::Expected chore(release): vMAJOR.MINOR.PATCH"
-            exit 1
-          fi
-          tag="${BASH_REMATCH[1]}"
-          notes="releases/$tag.md"
-          test -s "$notes"
-          repo="repos/$GH_REPO"
-          existing="$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")"
-          if [[ -n "$existing" && "$existing" != "$GITHUB_SHA" ]]; then
-            echo "::error::Tag $tag already exists on another object"
-            exit 1
-          fi
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" --title "ticklease $tag" --notes-file "$notes"
-          fi
-          test "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
-          url="$(gh api "$repo/releases/tags/$tag" --jq 'select(.draft == false and .prerelease == false) | .html_url')"
-          test -n "$url"
-          echo "Published $url at $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          subject=$(git log -1 --format=%s)
+          number='(0|[1-9][0-9]*)'
+          [[ $subject =~ ^chore\(release\):\ (v$number\.$number\.$number)$ ]]
+          tag=${BASH_REMATCH[1]}
+          test -s "releases/$tag.md"
+          ref="refs/tags/$tag"
+          git push origin "$GITHUB_SHA:$ref"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --verify-tag --title "ticklease $tag" \
+              --notes-file "releases/$tag.md"
+          test "$(git ls-remote origin "$ref" | cut -f1)" = "$GITHUB_SHA"
+          gh release view "$tag" --json url,isDraft,isPrerelease \
+            --jq 'if .isDraft or .isPrerelease then error("not published")
+                  else .url end' >> "$GITHUB_STEP_SUMMARY"

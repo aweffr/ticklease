@@ -68,4 +68,7 @@ TICKLEASE_EXPECT_MYSQL=8.0 TICKLEASE_EXPECT_POSTGRES=15 \
 - `POSTGRES_DSN` 采用 `postgres://user:password@127.0.0.1:5432/database` 格式。
 - 本地可只提供其中一个连接串。指定 `TICKLEASE_EXPECT_MYSQL` 或 `TICKLEASE_EXPECT_POSTGRES` 后，对应库连接串缺失或服务端版本不符都会使测试失败。
 
-[持续测试](../.github/workflows/test.yml) 使用 Go 1.25.x 与当前稳定版。每个 Go 版本有 5 个并行作业，每个作业启动两个独立数据库，分别运行完整测试。发布步骤等待全部作业通过。
+[持续测试](../.github/workflows/test.yml) 使用 Go 1.25.x 和当前稳定版。每组都运行核心库、双库集成测试和 Web 示例。
+
+- 日常推送和拉取请求使用 MySQL 8.4 和 PostgreSQL 19，共 2 组。
+- 发布提交覆盖 MySQL 8.0 至 8.4 和 PostgreSQL 15 至 19，共 10 组。全部通过后才创建标签和 GitHub Release。
