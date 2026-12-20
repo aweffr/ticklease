@@ -60,6 +60,20 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 	return nil
 }
 
+// Validate every referenced column without fetching data or migrating on startup.
+func (s *Scheduler) checkSchema(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT
+ s.name,s.spec,s.zone_name,s.next_ms,s.active_run,
+ r.id,r.name,r.scheduled_ms,r.is_cron,r.payload,r.status,r.available_ms,r.attempt,
+ r.max_attempts,r.retry_ms,r.timeout_ms,r.worker_id,r.last_error,r.finished_ms,
+ a.run_id,a.num,a.worker_id,a.status,a.error_text,a.started_ms,a.finished_ms
+ FROM tl_schedules s CROSS JOIN tl_runs r CROSS JOIN tl_attempts a WHERE 1=0`)
+	if err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
 // Only internal SQL templates pass through bind. None contain quoted '?'.
 func (s *Scheduler) bind(q string) string {
 	if s.dialect == MySQL {
@@ -104,13 +118,21 @@ func exactlyOne(r sql.Result, err error) error {
 	return nil
 }
 
-func (s *Scheduler) transact(ctx context.Context, fn func(*sql.Tx) error) error {
+// Each candidate gets a separate deadline. A blocked row must not consume
+// the entire lease or indefinitely delay the rest of the batch.
+func (s *Scheduler) operation(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, min(5*time.Second, s.cfg.Lease/2))
+}
+
+func (s *Scheduler) transact(parent context.Context, fn func(context.Context, *sql.Tx) error) error {
+	ctx, cancel := s.operation(parent)
+	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(tx); err != nil {
+	if err := fn(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -145,7 +167,9 @@ func (s *Scheduler) ensureSchedule(ctx context.Context, d definition) error {
 func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
 	now := time.Now()
 	in, args := filter(names, now.UnixMilli())
-	rows, err := s.db.QueryContext(ctx, s.bind(`SELECT name,next_ms FROM tl_schedules
+	read, cancel := s.operation(ctx)
+	defer cancel()
+	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,next_ms FROM tl_schedules
  WHERE active_run='' AND name IN `+in+` AND next_ms<=? ORDER BY next_ms,name LIMIT 64`), args...)
 	if err != nil {
 		return err
@@ -171,7 +195,7 @@ func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
 			return ctx.Err()
 		}
 		d := s.jobs[entry.name]
-		if err := s.fire(ctx, d, entry.at, now); err != nil && !errors.Is(err, errLost) {
+		if err := s.fire(ctx, d, entry.at, time.Now()); err != nil && !errors.Is(err, errLost) {
 			s.report(ctx, "fire "+entry.name, err)
 		}
 	}
@@ -185,7 +209,7 @@ func (s *Scheduler) fire(ctx context.Context, d definition, at int64, now time.T
 		return errors.New("no later occurrence")
 	}
 	id := runID("cron", d.Name, strconv.FormatInt(at, 10))
-	return s.transact(ctx, func(tx *sql.Tx) error {
+	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET next_ms=?, active_run=?
  WHERE name=? AND spec=? AND zone_name=? AND next_ms=? AND active_run=''`),
 			next.UnixMilli(), id, d.Name, d.Cron, d.TimeZone, at))

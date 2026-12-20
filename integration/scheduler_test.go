@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -57,6 +58,8 @@ func TestDatabases(t *testing.T) {
 				})
 			}
 			run("competing_replicas", contention)
+			run("blocked_candidate", blockedCandidate)
+			run("incomplete_schema", incompleteSchema)
 			run("cron", cron)
 			run("failure_policy", retries)
 			run("transaction", transactional)
@@ -64,7 +67,8 @@ func TestDatabases(t *testing.T) {
 			run("shutdown_success", shutdownSuccess)
 			run("timeout", timeout)
 			run("shutdown_and_restart", shutdown)
-			run("stale_owner", staleOwner)
+			run("stale_owner", func(t *testing.T, f fixture) { staleOwner(t, f, false) })
+			run("stale_owner_shutdown", func(t *testing.T, f fixture) { staleOwner(t, f, true) })
 			run("crash_and_recover", func(t *testing.T, f fixture) { crash(t, f, 2) })
 			run("crash_on_last_attempt", func(t *testing.T, f fixture) { crash(t, f, 1) })
 		})
@@ -188,6 +192,9 @@ func contention(t *testing.T, f fixture) {
 	check(t, err)
 	if _, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at, []byte("different")); !errors.Is(err, tl.ErrConflict) {
 		t.Fatalf("changed payload with same key: %v", err)
+	}
+	if _, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at.Add(time.Millisecond), []byte("hello")); !errors.Is(err, tl.ErrConflict) {
+		t.Fatalf("changed schedule with same key: %v", err)
 	}
 	runs, err := nodes[0].Runs(t.Context(), f.name, 10)
 	check(t, err)
@@ -348,22 +355,26 @@ func shutdown(t *testing.T, f fixture) {
 	finished(t, second, id, "succeeded", "failed", "succeeded")
 }
 
-// Hold the first worker's only connection while its handler is running.
-// This prevents renewal without disrupting the survivor's connection pool.
-// Both nodes deliberately reuse the same WorkerID. A stale failure must not
-// overwrite the next claim even when the owner names match.
-func staleOwner(t *testing.T, f fixture) {
+// A blocked heartbeat abandons its claim locally. Shutdown stops renewal too,
+// but the old worker still tries to persist its result using a fresh context.
+// Both nodes reuse the same WorkerID so only the attempt number fences that write.
+func staleOwner(t *testing.T, f fixture, shutdown bool) {
 	isolated, err := sql.Open(f.driver, os.Getenv(f.env))
 	check(t, err)
 	isolated.SetMaxOpenConns(1)
 	t.Cleanup(func() { isolated.Close() })
-	old := f
-	old.db = isolated
+	var logs strings.Builder
+	first, err := tl.New(isolated, f.dialect, tl.Config{
+		WorkerID: "same-owner", Lease: lease, PollInterval: 25 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	check(t, err)
 	ready := make(chan error, 1)
+	cancelled := make(chan error, 1)
 	release := make(chan struct{})
 	takeover := make(chan struct{}, 1)
 	finish := make(chan struct{})
-	job := tl.Job{Name: f.name, MaxAttempts: 2, Handler: func(ctx context.Context, task tl.Task) error {
+	job := tl.Job{Name: f.name, MaxAttempts: 2, RetryDelay: 50 * time.Millisecond, Handler: func(ctx context.Context, task tl.Task) error {
 		if task.Attempt == 2 {
 			takeover <- struct{}{}
 			select {
@@ -379,10 +390,12 @@ func staleOwner(t *testing.T, f fixture) {
 			return err
 		}
 		defer conn.Close()
-		<-release
+		<-ctx.Done()
+		cancelled <- context.Cause(ctx)
+		<-release // Deliberately keep running until the successor owns the run.
 		return tl.Permanent(errors.New("stale result"))
 	}}
-	first := old.node(t, "same-owner", job)
+	check(t, first.Register(job))
 	id, err := first.Enqueue(t.Context(), f.name, "stale", time.Now(), nil)
 	check(t, err)
 	stop := start(t, first)
@@ -394,6 +407,17 @@ func staleOwner(t *testing.T, f fixture) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first worker did not acquire connection")
 	}
+	if shutdown {
+		go stop() // Run waits for the handler, which is still blocked on release.
+	}
+	select {
+	case cause := <-cancelled:
+		if shutdown != errors.Is(cause, context.Canceled) {
+			t.Fatalf("unexpected cancellation cause: %v", cause)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first handler was not cancelled")
+	}
 	second := f.node(t, "same-owner", job)
 	start(t, second)
 	select {
@@ -403,9 +427,15 @@ func staleOwner(t *testing.T, f fixture) {
 	}
 	unblock()
 	stop()
+	if t.Failed() {
+		return // A timed-out worker may still be writing logs.
+	}
+	if shutdown && !strings.Contains(logs.String(), "ticklease: stale claim") {
+		t.Fatalf("expected the stale write to be rejected, got logs: %s", logs.String())
+	}
 	run, err := second.GetRun(t.Context(), id)
 	check(t, err)
-	if run.Status != "running" || run.Attempt != 2 {
+	if run.Status != "running" || run.Attempt != 2 || run.WorkerID != "same-owner" {
 		t.Fatalf("stale result overwrote successor: %+v", run)
 	}
 	close(finish)

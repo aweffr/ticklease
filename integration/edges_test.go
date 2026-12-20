@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,59 @@ import (
 
 	tl "github.com/aweffr/ticklease"
 )
+
+func blockedCandidate(t *testing.T, f fixture) {
+	ctx := t.Context()
+	seen := make(chan string, 2)
+	s := f.node(t, "worker", tl.Job{Name: f.name, MaxAttempts: 1, Handler: func(_ context.Context, task tl.Task) error {
+		seen <- task.RunID
+		return nil
+	}})
+	first, err := s.Enqueue(ctx, f.name, "first", time.Now().Add(-time.Minute), nil)
+	check(t, err)
+	second, err := s.Enqueue(ctx, f.name, "second", time.Time{}, nil)
+	check(t, err)
+
+	// Hold a write lock on the oldest candidate across several polls.
+	tx, err := f.db.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	query := "UPDATE tl_runs SET worker_id='held' WHERE id=?"
+	if f.dialect == tl.Postgres {
+		query = "UPDATE tl_runs SET worker_id='held' WHERE id=$1"
+	}
+	_, err = tx.ExecContext(ctx, query, first)
+	check(t, err)
+	start(t, s)
+	select {
+	case id := <-seen:
+		if id != second {
+			t.Fatalf("expected unlocked run %s first, got %s", second, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("locked candidate blocked unrelated work")
+	}
+	finished(t, s, second, "succeeded", "succeeded")
+	check(t, tx.Rollback())
+	finished(t, s, first, "succeeded", "succeeded")
+}
+
+func incompleteSchema(t *testing.T, f fixture) {
+	// Shadow the real table on a single disposable connection.
+	db, err := sql.Open(f.driver, os.Getenv(f.env))
+	check(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	f.db = db
+	_, err = db.ExecContext(t.Context(), "CREATE TEMPORARY TABLE tl_runs (id VARCHAR(64) PRIMARY KEY)")
+	check(t, err)
+	s := f.node(t, "worker", tl.Job{Name: f.name, Handler: func(context.Context, tl.Task) error { return nil }})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.Run(ctx); err == nil || !strings.Contains(err.Error(), "Migrate") {
+		t.Fatalf("expected migration guidance for a one-shot worker, got %v", err)
+	}
+}
 
 func transactional(t *testing.T, f fixture) {
 	ctx := t.Context()

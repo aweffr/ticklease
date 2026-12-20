@@ -10,26 +10,39 @@ import (
 func invoke(ctx context.Context, fn func(context.Context, Task) error, t Task) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			err = fmt.Errorf("handler panic: %v", v)
+			err = errors.New(clean(fmt.Sprintf("handler panic: %v", v)))
 		}
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return fn(ctx, t)
+	// Error, As and Unwrap are user code too. Snapshot the error inside the
+	// recovery boundary before passing it to the store or the logger.
+	result := fn(ctx, t)
+	if result == nil {
+		return nil
+	}
+	summary := errors.New(clean(result.Error()))
+	var terminal permanent
+	if errors.As(result, &terminal) {
+		return Permanent(summary)
+	}
+	return summary
 }
 
 // heartbeat only extends a currently held lease. If ownership is uncertain,
 // stop the handler and let the database arbitrate recovery.
 func (s *Scheduler) heartbeat(ctx context.Context, c claim, stop context.CancelCauseFunc) {
-	ticker := time.NewTicker(s.cfg.Lease / 3)
-	defer ticker.Stop()
+	// Account for time spent claiming the row or waiting for a renewal.
+	lead := s.cfg.Lease - s.cfg.Lease/3
 	until := c.until
+	timer := time.NewTimer(time.Until(time.UnixMilli(until).Add(-lead)))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			now := time.Now()
 			if now.UnixMilli() >= until {
 				stop(errLost)
@@ -42,11 +55,12 @@ func (s *Scheduler) heartbeat(ctx context.Context, c claim, stop context.CancelC
 				return
 			}
 			if err != nil || time.Now().UnixMilli() >= until {
-				s.report(ctx, "renew "+c.id, err)
 				stop(errLost)
+				s.report(context.WithoutCancel(ctx), "renew "+c.id, err)
 				return
 			}
 			until = now.Add(s.cfg.Lease).UnixMilli()
+			timer.Reset(time.Until(time.UnixMilli(until).Add(-lead)))
 		}
 	}
 }
@@ -55,7 +69,8 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	if time.Now().UnixMilli() >= c.until {
 		return
 	}
-	ctx, cancel := context.WithDeadline(parent, c.deadline)
+	deadline := time.Now().Add(time.Duration(c.timeoutMS) * time.Millisecond)
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	taskCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -64,7 +79,7 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	result := invoke(taskCtx, s.jobs[c.name].Handler, c.task)
 	// Don't turn an acknowledged success into a failure just because the
 	// process received a shutdown signal immediately after the effect.
-	if !time.Now().Before(c.deadline) && result == nil {
+	if !time.Now().Before(deadline) && result == nil {
 		result = context.DeadlineExceeded
 	}
 	stop(nil)
@@ -73,8 +88,7 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 		return
 	}
 	// Give an interrupted claim a bounded chance to persist failure on shutdown.
-	write, closeWrite := context.WithTimeout(context.WithoutCancel(parent), min(5*time.Second, s.cfg.Lease))
-	defer closeWrite()
+	write := context.WithoutCancel(parent) // resolve applies its own transaction timeout.
 	err := s.resolve(write, c.candidate, result, false)
 	if err != nil {
 		s.cfg.Logger.WarnContext(write, "ticklease: result not committed", "run", c.id, "attempt", c.attempt, "error", err)

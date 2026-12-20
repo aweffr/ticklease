@@ -209,6 +209,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 	s.started = true
 	s.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := s.checkSchema(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("ticklease: check database schema (run Migrate for a new installation): %w", err)
+	}
 	var names, periodic []string
 	for name, d := range s.jobs {
 		names = append(names, name)

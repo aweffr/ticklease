@@ -19,9 +19,8 @@ type candidate struct {
 
 type claim struct {
 	candidate
-	task     Task
-	until    int64
-	deadline time.Time
+	task  Task
+	until int64
 }
 
 // Candidate reads don't hold locks. Only the conditional UPDATE can win.
@@ -34,12 +33,15 @@ func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan str
 		if state == "pending" && len(slots) == cap(slots) {
 			break
 		}
-		rows, err := s.db.QueryContext(ctx, s.bind(`SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
+		read, cancel := s.operation(ctx)
+		rows, err := s.db.QueryContext(read, s.bind(`SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
  FROM tl_runs WHERE name IN `+in+` AND available_ms<=? AND status=? ORDER BY available_ms,id LIMIT 64`), append(args, state)...)
 		if err != nil {
+			cancel()
 			return err
 		}
 		list, err := candidates(rows)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -88,16 +90,16 @@ func candidates(rows *sql.Rows) ([]candidate, error) {
 }
 
 func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
-	now := time.Now()
-	until := now.Add(s.cfg.Lease).UnixMilli()
-	c := claim{candidate: r, until: until, deadline: now.Add(time.Duration(r.timeoutMS) * time.Millisecond)}
+	c := claim{candidate: r}
 	c.attempt++
 	c.task = Task{RunID: r.id, Name: r.name, Attempt: c.attempt, ScheduledAt: time.UnixMilli(r.at).UTC()}
-	err := s.transact(ctx, func(tx *sql.Tx) error {
+	err := s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		now := time.Now()
+		c.until = now.Add(s.cfg.Lease).UnixMilli()
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_runs
  SET status='running',attempt=attempt+1,available_ms=?,worker_id=?
  WHERE id=? AND status='pending' AND attempt=? AND attempt<max_attempts AND available_ms<=?`),
-			until, s.cfg.WorkerID, r.id, r.attempt, now.UnixMilli()))
+			c.until, s.cfg.WorkerID, r.id, r.attempt, now.UnixMilli()))
 		if err != nil {
 			return err
 		}
@@ -163,16 +165,16 @@ func decide(r candidate, err error, expired bool, now int64) outcome {
 // The run counter is never reset. It fences a stale worker even if two
 // processes happen to use the same WorkerID.
 func (s *Scheduler) resolve(ctx context.Context, r candidate, result error, expired bool) error {
-	now := time.Now().UnixMilli()
-	o := decide(r, result, expired, now)
-	guard := " AND available_ms>? AND worker_id=?"
-	args := []any{o.run, o.available, o.finished, o.message, r.id, r.attempt, now}
-	if expired {
-		guard = " AND available_ms<=?"
-	} else {
-		args = append(args, s.cfg.WorkerID)
-	}
-	return s.transact(ctx, func(tx *sql.Tx) error {
+	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		now := time.Now().UnixMilli()
+		o := decide(r, result, expired, now)
+		guard := " AND available_ms>? AND worker_id=?"
+		args := []any{o.run, o.available, o.finished, o.message, r.id, r.attempt, now}
+		if expired {
+			guard = " AND available_ms<=?"
+		} else {
+			args = append(args, s.cfg.WorkerID)
+		}
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_runs
  SET status=?,available_ms=?,finished_ms=?,last_error=?
  WHERE id=? AND status='running' AND attempt=?`+guard), args...))
