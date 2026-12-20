@@ -34,6 +34,8 @@ func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
 
 // EnqueueTx applies the same replay rules as Enqueue within tx. Only the
 // caller commits or rolls back. Deduplication covers the job, not other writes.
+// Enqueue near commit: concurrent inserts invisible to a MySQL snapshot
+// can require a row lock until the caller ends the transaction.
 func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
 	if tx == nil {
 		return "", errors.New("ticklease: nil transaction")
@@ -60,13 +62,32 @@ func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (stri
 	}
 	id := s.runID("once", req.Job, req.Key)
 	data := base64.StdEncoding.EncodeToString(req.Payload)
+	query := "SELECT scheduled_ms,payload FROM tl_runs WHERE id=?"
+	match := func(query string) (string, error) {
+		var stored string
+		var at int64
+		if err := db.QueryRowContext(ctx, s.bind(query), id).Scan(&at, &stored); err != nil {
+			return "", err
+		}
+		if data != stored || (!req.At.IsZero() && at != req.At.UnixMilli()) {
+			return "", ErrConflict
+		}
+		return id, nil
+	}
+	// An upsert on an existing MySQL row would hold an exclusive lock
+	// until commit and could prevent a running job from renewing its lease.
+	// The request fields are immutable, so a visible match needs no lock.
+	if _, transactional := db.(*sql.Tx); s.dialect == MySQL && transactional {
+		if existing, err := match(query); !errors.Is(err, sql.ErrNoRows) {
+			return existing, err
+		}
+	}
 	res, err := s.insert(ctx, db, d, id, req.At, 0, data)
 	if err != nil {
 		return "", err
 	}
 	// Read in a separate statement: a concurrent insert that caused a
 	// PostgreSQL conflict might not be visible in the INSERT's snapshot.
-	query := "SELECT scheduled_ms,payload FROM tl_runs WHERE id=?"
 	if s.dialect == Postgres {
 		n, err := res.RowsAffected()
 		if err != nil {
@@ -80,15 +101,7 @@ func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (stri
 		// read sees the current row even in a repeatable-read transaction.
 		query += " FOR UPDATE"
 	}
-	var stored string
-	var at int64
-	if err := db.QueryRowContext(ctx, s.bind(query), id).Scan(&at, &stored); err != nil {
-		return "", err
-	}
-	if data != stored || (!req.At.IsZero() && at != req.At.UnixMilli()) {
-		return "", ErrConflict
-	}
-	return id, nil
+	return match(query)
 }
 
 // Values for Run.Status and Attempt.Status.

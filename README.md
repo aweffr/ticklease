@@ -136,7 +136,8 @@ slog.Info("run", "status", run.Status, "attempts", len(attempts))
 
 - `Enqueue(ctx, req)` 和 `EnqueueTx(ctx, tx, req)` 都按任务名和业务键去重。相同请求返回已有 ID，即使任务已经完成。
 - `Payload` 最多 49,149 字节。参数字节不同，或显式传入的 `At` 与原计划相差至少一个 Unix 毫秒刻度，均返回 `ErrConflict`。省略时间不会修改已有计划。
-- `EnqueueTx` 只使用传入的 `*sql.Tx`，由应用提交或回滚。任务去重不涵盖同一事务里的其他业务写入。见[订单到期处理](example_test.go)和 [sqlx、GORM 示例](examples/web/integration_test.go)。
+- `EnqueueTx` 只使用传入的 `*sql.Tx`，由应用提交或回滚。任务去重不涵盖同一事务里的其他业务写入。
+  MySQL 建议在事务末尾入队，减少并发同键写入的锁等待。见[订单到期处理](example_test.go)和 [sqlx、GORM 示例](examples/web/integration_test.go)。
 - `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。
   `Attempts` 按尝试次数正序返回。
   运行状态为 `StatusPending`、`StatusRunning`、`StatusSucceeded` 或 `StatusFailed`。

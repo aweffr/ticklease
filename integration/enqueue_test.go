@@ -113,3 +113,49 @@ func enqueueRace(t *testing.T, f fixture) {
 		check(t, err)
 	}
 }
+
+// A retry of an already visible request must not hold the worker's row lock
+// while the caller finishes other business writes.
+func replayDuringExecution(t *testing.T, f fixture) {
+	ctx := t.Context()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	s := f.node(t, "active", tl.Job{Name: f.name, MaxAttempts: 1, Handler: func(ctx context.Context, _ tl.Task) error {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}})
+	req := tl.Request{Job: f.name, Key: "active"}
+	id, err := s.Enqueue(ctx, req)
+	check(t, err)
+	start(t, s)
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	tx, err := f.db.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	again, err := s.EnqueueTx(ctx, tx, req)
+	check(t, err)
+	if again != id {
+		t.Fatal("replay returned another ID")
+	}
+	time.Sleep(lease + lease/3)
+	close(release)
+	// Read from another connection before committing the replay.
+	eventually(t, func() bool {
+		r, err := s.GetRun(ctx, id)
+		check(t, err)
+		if r.Status == tl.StatusFailed || r.AvailableAt.Before(f.now(t)) && r.Status == tl.StatusRunning {
+			t.Fatal("replay blocked the worker", r)
+		}
+		return r.Status == tl.StatusSucceeded
+	})
+	check(t, tx.Commit())
+}

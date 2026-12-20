@@ -77,6 +77,7 @@ func TestDatabases(t *testing.T) {
 			run("transaction", transactional)
 			run("enqueue_replay", enqueueReplay)
 			run("enqueue_race", enqueueRace)
+			run("replay_during_execution", replayDuringExecution)
 			run("wakeup", wakeup)
 			run("burst", burst)
 			run("table_prefix", tablePrefix)
