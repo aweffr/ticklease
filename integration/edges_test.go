@@ -89,11 +89,16 @@ func transactional(t *testing.T, f fixture) {
 	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("rollback left a run", err)
 	}
+	start(t, s)
 	tx2, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx2.Rollback()
 	id2, err := s.EnqueueTx(ctx, tx2, tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
 	check(t, err)
+	time.Sleep(2 * 25 * time.Millisecond)
+	if count.Load() != 0 {
+		t.Fatal("handler ran before commit")
+	}
 	check(t, tx2.Commit())
 	if id2 != id {
 		t.Fatal("key changed across rollback")
@@ -101,7 +106,6 @@ func transactional(t *testing.T, f fixture) {
 	if _, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "key", Payload: []byte("different")}); !errors.Is(err, tl.ErrConflict) {
 		t.Fatalf("want conflict: %v", err)
 	}
-	start(t, s)
 	finished(t, s, id, "succeeded", "succeeded")
 	if count.Load() != 1 {
 		t.Fatal("wrong invocation count")

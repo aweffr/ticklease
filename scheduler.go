@@ -80,6 +80,7 @@ type Scheduler struct {
 	cfg         Config
 	mu          sync.RWMutex
 	done        chan struct{}
+	ready       chan struct{}
 	stop, abort context.CancelFunc
 	jobs        map[string]definition
 }
@@ -123,7 +124,7 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 	case len(cfg.WorkerID) > 128 || clean(cfg.WorkerID) != cfg.WorkerID:
 		return nil, errors.New("ticklease: WorkerID must be valid UTF-8 without NUL, up to 128 bytes")
 	}
-	return &Scheduler{db: db, dialect: dialect, cfg: cfg, jobs: make(map[string]definition)}, nil
+	return &Scheduler{db: db, dialect: dialect, cfg: cfg, jobs: make(map[string]definition), ready: make(chan struct{}, 1)}, nil
 }
 
 // Register adds a handler locally. Names are lowercase ASCII and unique.
@@ -330,22 +331,56 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
+// Notifications are hints. A full channel already guarantees a pending check.
+func (s *Scheduler) wake() {
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Scheduler) loop(ctx, tasks context.Context, names, periodic []string) {
-	slots := make(chan struct{}, s.cfg.Concurrency)
-	var wg sync.WaitGroup
-	defer wg.Wait()
 	ticker := time.NewTicker(s.cfg.PollInterval)
 	defer ticker.Stop()
+	// The dispatcher owns the count. A worker releases its slot only after
+	// persisting the result. No worker waits for the dispatcher to exit.
+	finished := make(chan struct{}, s.cfg.Concurrency)
+	active := 0
+	launch := func(c claim) {
+		active++
+		go func() {
+			defer func() { finished <- struct{}{} }()
+			s.execute(tasks, c)
+		}()
+	}
+	poll, pending := true, true
 	for ctx.Err() == nil {
-		if len(periodic) > 0 {
-			s.report(ctx, "schedule", s.fireDue(ctx, periodic))
+		if poll {
+			if len(periodic) > 0 {
+				s.report(ctx, "schedule", s.fireDue(ctx, periodic))
+			}
+			s.report(ctx, "recover", s.recoverExpired(ctx, names))
+			poll = false
 		}
-		s.report(ctx, "dispatch", s.dispatch(ctx, tasks, names, slots, &wg))
+		if pending && active < s.cfg.Concurrency {
+			pending = s.dispatch(ctx, names, s.cfg.Concurrency-active, launch)
+			// Yield between full pages so a busy queue cannot stall maintenance.
+			if pending && active < s.cfg.Concurrency {
+				s.wake()
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return
 		case <-ticker.C:
+			poll, pending = true, true
+		case <-s.ready:
+			pending = true
+		case <-finished:
+			active--
 		}
+	}
+	for range active {
+		<-finished
 	}
 }
 

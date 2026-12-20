@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -23,56 +22,64 @@ type claim struct {
 	until time.Time // local monotonic safety deadline, never stored or compared to database timestamps
 }
 
+const batchSize = 64
+
 // Candidate reads don't hold locks. Only the conditional UPDATE can win.
-func (s *Scheduler) dispatch(ctx, tasks context.Context, names []string, slots chan struct{}, wg *sync.WaitGroup) error {
+func (s *Scheduler) dueRuns(ctx context.Context, names []string, state string) ([]candidate, error) {
 	in, args := filter(names)
-	// Separate scans let expired leases reach a terminal state even if this
-	// process's handler slots are all occupied.
-	for _, state := range []string{StatusRunning, StatusPending} {
-		if state == StatusPending && len(slots) == cap(slots) {
-			break
+	read, cancel := s.operation(ctx)
+	defer cancel()
+	rows, err := s.db.QueryContext(read, s.bind(`SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
+ FROM tl_runs WHERE name IN `+in+` AND available_ms<=@now_ms AND status=? ORDER BY available_ms,id LIMIT ?`), append(args, state, batchSize)...)
+	if err != nil {
+		return nil, err
+	}
+	return candidates(rows)
+}
+
+// Expired leases must be recovered even when all local slots are occupied.
+func (s *Scheduler) recoverExpired(ctx context.Context, names []string) error {
+	list, err := s.dueRuns(ctx, names, StatusRunning)
+	if err != nil {
+		return err
+	}
+	for _, r := range list {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		read, cancel := s.operation(ctx)
-		rows, err := s.db.QueryContext(read, s.bind(`SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
- FROM tl_runs WHERE name IN `+in+` AND available_ms<=@now_ms AND status=? ORDER BY available_ms,id LIMIT 64`), append(args, state)...)
-		if err != nil {
-			cancel()
-			return err
-		}
-		list, err := candidates(rows)
-		cancel()
-		if err != nil {
-			return err
-		}
-		for _, r := range list {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if state == StatusRunning {
-				err := s.resolve(ctx, r, nil, true)
-				if err != nil && !errors.Is(err, errLost) {
-					s.report(ctx, "recover "+r.id, err)
-				}
-				continue
-			}
-			if len(slots) == cap(slots) {
-				break
-			}
-			c, err := s.acquire(ctx, r)
-			if err != nil {
-				if !errors.Is(err, errLost) {
-					s.report(ctx, "claim "+r.id, err)
-				}
-				continue
-			}
-			slots <- struct{}{}
-			wg.Go(func() {
-				defer func() { <-slots }()
-				s.execute(tasks, c)
-			})
+		if err := s.resolve(ctx, r, nil, true); err != nil && !errors.Is(err, errLost) {
+			s.report(ctx, "recover "+r.id, err)
 		}
 	}
 	return nil
+}
+
+// Return whether a slot release or another page may uncover more work.
+func (s *Scheduler) dispatch(ctx context.Context, names []string, free int, launch func(claim)) bool {
+	list, err := s.dueRuns(ctx, names, StatusPending)
+	if err != nil {
+		s.report(ctx, "dispatch", err)
+		return false
+	}
+	claimed := 0
+	for _, r := range list {
+		if ctx.Err() != nil {
+			return false
+		}
+		if claimed == free {
+			return true
+		}
+		c, err := s.acquire(ctx, r)
+		if err != nil {
+			if !errors.Is(err, errLost) {
+				s.report(ctx, "claim "+r.id, err)
+			}
+			continue
+		}
+		launch(c)
+		claimed++
+	}
+	return claimed > 0 && len(list) == batchSize
 }
 
 func candidates(rows *sql.Rows) ([]candidate, error) {

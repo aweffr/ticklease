@@ -25,7 +25,11 @@ type Request struct {
 // Different payloads or explicit times (to the millisecond) return ErrConflict.
 // A zero At never changes an existing schedule.
 func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
-	return s.enqueue(ctx, s.db, req)
+	id, err := s.enqueue(ctx, s.db, req)
+	if err == nil {
+		s.wake()
+	}
+	return id, err
 }
 
 // EnqueueTx applies the same replay rules as Enqueue within tx. Only the
