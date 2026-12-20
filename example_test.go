@@ -79,12 +79,12 @@ func ExampleScheduler_EnqueueTx() {
 		if err != nil {
 			return "", err
 		}
-		defer tx.Rollback() // Also roll back on a duplicate enqueue key.
+		defer tx.Rollback()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO orders(id,status) VALUES (?,'pending')`, id); err != nil {
 			return "", err
 		}
 		// Each order has one expiry job keyed by its ID.
-		runID, err := s.EnqueueTx(ctx, tx, "order.expire", id, expiresAt, []byte(id))
+		runID, err := s.EnqueueTx(ctx, tx, ticklease.Request{Job: "order.expire", Key: id, At: expiresAt, Payload: []byte(id)})
 		if err != nil {
 			return "", err
 		}

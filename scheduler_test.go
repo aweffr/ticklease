@@ -49,7 +49,7 @@ func TestValidation(t *testing.T) {
 	if err := s.Register(j); err == nil {
 		t.Error("duplicate registration")
 	}
-	if _, err := s.Enqueue(t.Context(), "foo", "big", time.Time{}, make([]byte, 49150)); err == nil {
+	if _, err := s.Enqueue(t.Context(), Request{Job: "foo", Key: "big", Payload: make([]byte, 49150)}); err == nil {
 		t.Error("oversized payload")
 	}
 	ctx, cancel := context.WithCancel(t.Context())

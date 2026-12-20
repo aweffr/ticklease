@@ -20,7 +20,7 @@
 ## 最小接入
 
 ```sh
-go get github.com/aweffr/ticklease@v1.1.0
+go get github.com/aweffr/ticklease@main
 ```
 
 把应用已有的 `*sql.DB` 传进来。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
@@ -80,8 +80,8 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 
 **调度以写库的时间为准。** 周期计划、到期判断、领取、续租、过期回收、重试及执行记录都使用数据库时间。应用进程通过单调时钟控制轮询间隔和超时。读取数据库时间失败时不会回退到本机日期。
 
-- 立即入队用 `time.Time{}`。`EnqueueTx` 在调用方事务的插入语句中取时，长事务也能得到入队时刻。
-- 显式传入的 `at` 是绝对时间。要从现在起延迟 30 分钟，可先调用 `now, err := s.Now(ctx)`，检查错误后传入 `now.Add(30 * time.Minute)`。在开始业务事务前读取，重试同一请求时复用原定时刻。参见[订单到期示例](example_test.go)。
+- 立即入队省略 `Request.At`。`EnqueueTx` 在调用方事务的插入语句中取时，长事务也能得到入队时刻。
+- 显式传入的 `Request.At` 是绝对时间。要从现在起延迟 30 分钟，可先调用 `now, err := s.Now(ctx)`，检查错误后传入 `now.Add(30 * time.Minute)`。在开始业务事务前读取，重试同一请求时复用原定时刻。参见[订单到期示例](example_test.go)。
 - 共享任务的实例须使用相同前缀。`ticklease.Config{TablePrefix: "orders"}` 会创建 `orders_tl_schedules`、`orders_tl_runs`、`orders_tl_attempts`，索引也带前缀。空值继续使用 `tl_*`。
 - 非空前缀需匹配 `^[a-z][a-z0-9_]{0,45}$`。使用 1 至 46 个字符，以小写英文字母开头，后续允许小写字母、数字和下划线。库自动添加分隔符。非法值在 `New` 时返回错误。
 - 从 v1.0.0 升级时，留空即可沿用原表、历史和运行 ID。设置新前缀会使用独立的表和运行 ID，需执行 `Migrate`，原数据不会自动搬迁。所有旧实例退出后，集群才会统一按数据库时钟调度。
@@ -91,8 +91,10 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 注册任务时省略 `Cron` 即可只接收一次性任务。有 Cron 的处理函数也可以单独调用。以下片段使用已注册的 `s`。
 
 ```go
-id, err := s.Enqueue(ctx, "daily.check", "manual-20261220-01",
-    time.Time{}, nil)
+id, err := s.Enqueue(ctx, ticklease.Request{
+    Job: "daily.check",
+    Key: "manual-20261220-01",
+})
 if err != nil {
     return err
 }
@@ -107,8 +109,9 @@ if err != nil {
 slog.Info("run", "status", run.Status, "attempts", len(attempts))
 ```
 
-- `Enqueue` 的零时间表示尽快执行。重复提交同一任务名、键和参数会返回已有 ID。零时间不会改变已有计划。指定未来执行时间时请在请求重试间复用原值。参数不同或显式时间按毫秒比较不一致时返回 `ErrConflict`。参数最多 49,149 字节。
-- `EnqueueTx(ctx, tx, name, key, at, payload)` 在调用方事务内插入。任意错误都要回滚事务，包括重复键。由调用方提交。此方法不会在事务外查询已有任务。参见[订单写入和到期处理](example_test.go)。
+- `Enqueue(ctx, req)` 和 `EnqueueTx(ctx, tx, req)` 都按任务名和业务键去重。相同请求返回已有 ID，即使任务已经完成。
+- `Payload` 最多 49,149 字节。参数字节不同，或显式传入的 `At` 与原计划相差至少一个 Unix 毫秒刻度，均返回 `ErrConflict`。省略时间不会修改已有计划。
+- `EnqueueTx` 只使用传入的 `*sql.Tx`，由应用提交或回滚。任务去重不涵盖同一事务里的其他业务写入。见[订单到期处理](example_test.go)和 [sqlx、GORM 示例](examples/web/integration_test.go)。
 - `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。`Attempts` 按尝试次数正序返回。运行状态为 `StatusPending`、`StatusRunning`、`StatusSucceeded` 或 `StatusFailed`。尝试记录另有 `StatusExpired`，表示租约过期且业务结果未知。
 - `Permanent(err)` 表示无需再试。普通错误、超时和处理函数内的 panic 均受尝试上限约束。
 - 人工补跑用新的业务键创建一条新运行。保留原运行和每次失败记录。重放前先确认下游结果，尤其是执行结果未知的过期任务。

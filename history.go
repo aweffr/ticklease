@@ -13,59 +13,75 @@ import (
 // schedule time that differs from the original time at millisecond resolution.
 var ErrConflict = errors.New("ticklease: conflicting use of an enqueue key")
 
-// Enqueue schedules a one-shot run. A zero time uses database time. Retrying with the
-// same name and key returns the original ID, even after completion. A key is
-// scoped to a job name and must be non-empty. Payloads are limited to 49,149 bytes.
-// Reuse the same payload and explicit time across retries to avoid ErrConflict.
-// A zero time skips the time comparison and never reschedules an existing run.
-func (s *Scheduler) Enqueue(ctx context.Context, name, key string, at time.Time, payload []byte) (string, error) {
-	return s.enqueue(ctx, nil, name, key, at, payload)
+// Request describes a one-shot run. Job and Key together identify the run.
+type Request struct {
+	Job     string    // Registered job name.
+	Key     string    // Non-empty business key, stable across retries.
+	At      time.Time // Zero means as soon as possible, using database time.
+	Payload []byte    // Up to 49,149 bytes. Compared byte-for-byte on replay.
 }
 
-// EnqueueTx inserts a one-shot run in the caller's transaction. Roll back
-// the entire transaction on ANY error, including a duplicate key. Unlike
-// Enqueue, this method never reads outside the transaction to resolve a
-// conflicting insert. The caller is responsible for committing.
-func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, name, key string, at time.Time, payload []byte) (string, error) {
+// Enqueue returns the original run ID on replay, even after completion.
+// Different payloads or explicit times (to the millisecond) return ErrConflict.
+// A zero At never changes an existing schedule.
+func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
+	return s.enqueue(ctx, s.db, req)
+}
+
+// EnqueueTx applies the same replay rules as Enqueue within tx. Only the
+// caller commits or rolls back. Deduplication covers the job, not other writes.
+func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
 	if tx == nil {
 		return "", errors.New("ticklease: nil transaction")
 	}
-	return s.enqueue(ctx, tx, name, key, at, payload)
+	return s.enqueue(ctx, tx, req)
 }
 
-func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, at time.Time, payload []byte) (string, error) {
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (string, error) {
 	s.mu.RLock()
-	d, ok := s.jobs[name]
+	d, ok := s.jobs[req.Job]
 	s.mu.RUnlock()
 	switch {
 	case !ok:
-		return "", fmt.Errorf("ticklease: unregistered job %q", name)
-	case key == "":
+		return "", fmt.Errorf("ticklease: unregistered job %q", req.Job)
+	case req.Key == "":
 		return "", errors.New("ticklease: enqueue key must not be empty")
-	case len(payload) > 49149:
+	case len(req.Payload) > 49149:
 		return "", errors.New("ticklease: payload exceeds 49149 bytes")
 	}
-	id := s.runID("once", name, key)
-	data := base64.StdEncoding.EncodeToString(payload)
-	if tx != nil {
-		if err := s.insert(ctx, tx, d, id, at, 0, data); err != nil {
-			return "", err
-		}
-		return id, nil
-	}
-	err := s.insert(ctx, s.db, d, id, at, 0, data)
-	if err == nil {
-		return id, nil
-	}
-	// Resolve both a duplicate insert and an ambiguous commit without relying
-	// on driver-specific error codes.
-	var stored string
-	var scheduled int64
-	lookup := s.db.QueryRowContext(ctx, s.bind("SELECT scheduled_ms,payload FROM tl_runs WHERE id=?"), id).Scan(&scheduled, &stored)
-	if lookup != nil {
+	id := s.runID("once", req.Job, req.Key)
+	data := base64.StdEncoding.EncodeToString(req.Payload)
+	res, err := s.insert(ctx, db, d, id, req.At, 0, data)
+	if err != nil {
 		return "", err
 	}
-	if data != stored || (!at.IsZero() && scheduled != at.UnixMilli()) {
+	// Read in a separate statement: a concurrent insert that caused a
+	// PostgreSQL conflict might not be visible in the INSERT's snapshot.
+	query := "SELECT scheduled_ms,payload FROM tl_runs WHERE id=?"
+	if s.dialect == Postgres {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if n == 1 {
+			return id, nil
+		}
+	} else {
+		// MySQL CLIENT_FOUND_ROWS can report 1 even on a duplicate. A locking
+		// read sees the current row even in a repeatable-read transaction.
+		query += " FOR UPDATE"
+	}
+	var stored string
+	var at int64
+	if err := db.QueryRowContext(ctx, s.bind(query), id).Scan(&at, &stored); err != nil {
+		return "", err
+	}
+	if data != stored || (!req.At.IsZero() && at != req.At.UnixMilli()) {
 		return "", ErrConflict
 	}
 	return id, nil

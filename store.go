@@ -243,24 +243,28 @@ func (s *Scheduler) fire(ctx context.Context, d definition, at int64, now time.T
 		if err != nil {
 			return err
 		}
-		return s.insert(ctx, tx, d, id, time.UnixMilli(at), 1, "")
+		_, err = s.insert(ctx, tx, d, id, time.UnixMilli(at), 1, "")
+		return err
 	})
 }
 
-type execer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func (s *Scheduler) insert(ctx context.Context, db execer, d definition, id string, at time.Time, periodic int, payload string) error {
+func (s *Scheduler) insert(ctx context.Context, db executor, d definition, id string, at time.Time, periodic int, payload string) (sql.Result, error) {
 	// Both uses of a nil timestamp resolve to the same instant, on the same
 	// connection as the INSERT. In particular EnqueueTx never borrows a second one.
 	var ms any
 	if !at.IsZero() {
 		ms = at.UnixMilli()
 	}
-	_, err := db.ExecContext(ctx, s.bind(`INSERT INTO tl_runs
+	query := `INSERT INTO tl_runs
  (id,name,scheduled_ms,is_cron,payload,status,available_ms,attempt,max_attempts,retry_ms,timeout_ms,worker_id,last_error,finished_ms)
- VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`),
+ VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`
+	if periodic == 0 {
+		if s.dialect == Postgres {
+			query += " ON CONFLICT (id) DO NOTHING"
+		} else {
+			query += " ON DUPLICATE KEY UPDATE id=id"
+		}
+	}
+	return db.ExecContext(ctx, s.bind(query),
 		id, d.Name, ms, periodic, payload, ms, d.MaxAttempts, d.RetryDelay.Milliseconds(), d.Timeout.Milliseconds())
-	return err
 }

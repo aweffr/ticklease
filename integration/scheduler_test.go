@@ -73,6 +73,8 @@ func TestDatabases(t *testing.T) {
 			run("cron", cron)
 			run("failure_policy", retries)
 			run("transaction", transactional)
+			run("enqueue_replay", enqueueReplay)
+			run("enqueue_race", enqueueRace)
 			run("table_prefix", tablePrefix)
 			run("database_clock", databaseClock)
 			run("downtime_and_overlap", downtime)
@@ -193,7 +195,7 @@ func contention(t *testing.T, f fixture) {
 		start(t, nodes[i])
 		wg.Go(func() {
 			<-barrier
-			ids[i], errs[i] = nodes[i].Enqueue(t.Context(), f.name, "idem", at, []byte("hello"))
+			ids[i], errs[i] = nodes[i].Enqueue(t.Context(), tl.Request{Job: f.name, Key: "idem", At: at, Payload: []byte("hello")})
 		})
 	}
 	close(barrier)
@@ -210,12 +212,12 @@ func contention(t *testing.T, f fixture) {
 	if history[0].StartedAt.Before(at) {
 		t.Fatalf("premature claim: %v < %v", history[0].StartedAt, at)
 	}
-	id, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at, []byte("hello"))
+	id, err := nodes[0].Enqueue(t.Context(), tl.Request{Job: f.name, Key: "idem", At: at, Payload: []byte("hello")})
 	check(t, err)
-	if _, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at, []byte("different")); !errors.Is(err, tl.ErrConflict) {
+	if _, err := nodes[0].Enqueue(t.Context(), tl.Request{Job: f.name, Key: "idem", At: at, Payload: []byte("different")}); !errors.Is(err, tl.ErrConflict) {
 		t.Fatalf("changed payload with same key: %v", err)
 	}
-	if _, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at.Add(time.Millisecond), []byte("hello")); !errors.Is(err, tl.ErrConflict) {
+	if _, err := nodes[0].Enqueue(t.Context(), tl.Request{Job: f.name, Key: "idem", At: at.Add(time.Millisecond), Payload: []byte("hello")}); !errors.Is(err, tl.ErrConflict) {
 		t.Fatalf("changed schedule with same key: %v", err)
 	}
 	runs, err := nodes[0].Runs(t.Context(), f.name, 10)
@@ -285,7 +287,7 @@ func retries(t *testing.T, f fixture) {
 		{"recover", "succeeded", []string{"failed", "failed", "succeeded"}},
 		{"exhaust", "failed", []string{"failed", "failed", "failed"}},
 	} {
-		id, err := s.Enqueue(t.Context(), f.name, tc.key, time.Time{}, []byte(tc.key))
+		id, err := s.Enqueue(t.Context(), tl.Request{Job: f.name, Key: tc.key, Payload: []byte(tc.key)})
 		check(t, err)
 		finished(t, s, id, tc.status, tc.attempts...)
 	}
@@ -323,7 +325,7 @@ func crash(t *testing.T, f fixture, maxAttempts int) {
 		return nil
 	}}
 	survivor := f.node(t, "survivor", job)
-	id, err := survivor.Enqueue(t.Context(), f.name, "crash", time.Time{}, nil)
+	id, err := survivor.Enqueue(t.Context(), tl.Request{Job: f.name, Key: "crash"})
 	check(t, err)
 	exe, err := os.Executable()
 	check(t, err)
@@ -363,7 +365,7 @@ func shutdown(t *testing.T, f fixture) {
 		return nil
 	}}
 	first := f.node(t, "first", job)
-	id, err := first.Enqueue(t.Context(), f.name, "shutdown", time.Time{}, nil)
+	id, err := first.Enqueue(t.Context(), tl.Request{Job: f.name, Key: "shutdown"})
 	check(t, err)
 	stop := start(t, first)
 	select {
@@ -419,7 +421,7 @@ func staleOwner(t *testing.T, f fixture, shutdown bool) {
 		return tl.Permanent(errors.New("stale result"))
 	}}
 	check(t, first.Register(job))
-	id, err := first.Enqueue(t.Context(), f.name, "stale", time.Time{}, nil)
+	id, err := first.Enqueue(t.Context(), tl.Request{Job: f.name, Key: "stale"})
 	check(t, err)
 	stop := start(t, first)
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -478,7 +480,7 @@ func timeout(t *testing.T, f fixture) {
 		return nil
 	}}
 	s := f.node(t, "timeout", job)
-	id, err := s.Enqueue(t.Context(), f.name, "timeout", time.Time{}, nil)
+	id, err := s.Enqueue(t.Context(), tl.Request{Job: f.name, Key: "timeout"})
 	check(t, err)
 	start(t, s)
 	finished(t, s, id, "succeeded", "failed", "succeeded")

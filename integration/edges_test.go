@@ -20,9 +20,9 @@ func blockedCandidate(t *testing.T, f fixture) {
 		seen <- task.RunID
 		return nil
 	}})
-	first, err := s.Enqueue(ctx, f.name, "first", f.now(t).Add(-time.Minute), nil)
+	first, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "first", At: f.now(t).Add(-time.Minute)})
 	check(t, err)
-	second, err := s.Enqueue(ctx, f.name, "second", time.Time{}, nil)
+	second, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "second"})
 	check(t, err)
 
 	// Hold a write lock on the oldest candidate across several polls.
@@ -80,7 +80,7 @@ func transactional(t *testing.T, f fixture) {
 	tx, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx.Rollback()
-	id, err := s.EnqueueTx(ctx, tx, f.name, "key", time.Time{}, []byte("hello"))
+	id, err := s.EnqueueTx(ctx, tx, tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
 	check(t, err)
 	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("uncommitted run visible", err)
@@ -92,13 +92,13 @@ func transactional(t *testing.T, f fixture) {
 	tx2, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx2.Rollback()
-	id2, err := s.EnqueueTx(ctx, tx2, f.name, "key", time.Time{}, []byte("hello"))
+	id2, err := s.EnqueueTx(ctx, tx2, tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
 	check(t, err)
 	check(t, tx2.Commit())
 	if id2 != id {
 		t.Fatal("key changed across rollback")
 	}
-	if _, err := s.Enqueue(ctx, f.name, "key", time.Time{}, []byte("different")); !errors.Is(err, tl.ErrConflict) {
+	if _, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "key", Payload: []byte("different")}); !errors.Is(err, tl.ErrConflict) {
 		t.Fatalf("want conflict: %v", err)
 	}
 	start(t, s)
@@ -193,7 +193,7 @@ func shutdownSuccess(t *testing.T, f fixture) {
 		<-ctx.Done()
 		return nil // already committed a business effect
 	}})
-	id, err := s.Enqueue(t.Context(), f.name, "committed", time.Time{}, nil)
+	id, err := s.Enqueue(t.Context(), tl.Request{Job: f.name, Key: "committed"})
 	check(t, err)
 	stop := start(t, s)
 	select {
@@ -232,7 +232,7 @@ func gracefulShutdown(t *testing.T, f fixture) {
 		}
 	}}
 	s := f.node(t, "draining", job)
-	id, err := s.Enqueue(ctx, f.name, "first", time.Time{}, nil)
+	id, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "first"})
 	check(t, err)
 	start(t, s)
 	select {
@@ -249,7 +249,7 @@ func gracefulShutdown(t *testing.T, f fixture) {
 		t.Fatalf("did not wait for handler: %v", err)
 	case <-time.After(2 * lease):
 	}
-	next, err := s.Enqueue(ctx, f.name, "second", time.Time{}, nil)
+	next, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "second"})
 	check(t, err)
 	close(release)
 	check(t, <-stopped)

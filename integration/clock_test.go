@@ -47,7 +47,7 @@ func databaseClock(t *testing.T, f fixture) {
 	defer tx.Rollback()
 	time.Sleep(40 * time.Millisecond)
 	before = read()
-	id, err := s.EnqueueTx(ctx, tx, f.name, "inside", time.Time{}, nil)
+	id, err := s.EnqueueTx(ctx, tx, tl.Request{Job: f.name, Key: "inside"})
 	check(t, err)
 	after := read()
 	check(t, tx.Commit())

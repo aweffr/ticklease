@@ -1,4 +1,4 @@
-// Command web runs an embedded scheduler and serves a read-only run history.
+// Command web runs an embedded scheduler and serves an HTTP job API.
 package main
 
 import (
@@ -26,18 +26,19 @@ const jobName = "example.db-check"
 func main() {
 	migrate := flag.Bool("migrate", false, "create scheduler tables and exit")
 	port := flag.Int("port", 8080, "loopback HTTP port")
+	router := flag.String("router", "chi", "HTTP router: chi or gin")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, logger, *migrate, *port); err != nil {
+	if err := run(ctx, logger, *migrate, *port, *router); err != nil {
 		logger.Error("application stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error {
+func run(ctx context.Context, logger *slog.Logger, migrate bool, port int, router string) error {
 	my, pg := os.Getenv("MYSQL_DSN"), os.Getenv("POSTGRES_DSN")
 	if (my == "") == (pg == "") {
 		return errors.New("set exactly one of MYSQL_DSN and POSTGRES_DSN")
@@ -83,6 +84,17 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 		return err
 	}
 
+	cancel()
+	return serve(ctx, logger, s, port, router)
+}
+
+func serve(ctx context.Context, logger *slog.Logger, s *ticklease.Scheduler, port int, router string) error {
+	handler, err := routes(router, s)
+	if err != nil {
+		return err
+	}
+	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	if err := s.Start(startup); err != nil {
 		return err
 	}
@@ -93,10 +105,8 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 		defer done()
 		return errors.Join(err, s.Shutdown(drain))
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /runs", history(s.Runs))
 	srv := &http.Server{
-		Handler: mux, ReadHeaderTimeout: 3 * time.Second,
+		Handler: handler, ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second,
 		IdleTimeout: time.Minute,
 	}
@@ -107,7 +117,7 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 
 	go func() {
 		defer stop()
-		logger.Info("serving run history", "url", "http://"+ln.Addr().String()+"/runs")
+		logger.Info("serving jobs", "url", "http://"+ln.Addr().String()+"/runs")
 		web <- srv.Serve(ln)
 	}()
 	<-ctx.Done()
@@ -128,14 +138,19 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 
 // Expose only the fields needed here. Production handlers may put private
 // information in payloads or error messages.
+type entry struct {
+	ID          string    `json:"id"`
+	ScheduledAt time.Time `json:"scheduled_at"`
+	Status      string    `json:"status"`
+	Attempt     int       `json:"attempt"`
+	MaxAttempts int       `json:"max_attempts"`
+}
+
+func summary(run ticklease.Run) entry {
+	return entry{run.ID, run.ScheduledAt, run.Status, run.Attempt, run.MaxAttempts}
+}
+
 func history(list func(context.Context, string, int) ([]ticklease.Run, error)) http.HandlerFunc {
-	type entry struct {
-		ID          string    `json:"id"`
-		ScheduledAt time.Time `json:"scheduled_at"`
-		Status      string    `json:"status"`
-		Attempt     int       `json:"attempt"`
-		MaxAttempts int       `json:"max_attempts"`
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -146,7 +161,7 @@ func history(list func(context.Context, string, int) ([]ticklease.Run, error)) h
 		}
 		out := make([]entry, 0, len(runs))
 		for _, run := range runs {
-			out = append(out, entry{run.ID, run.ScheduledAt, run.Status, run.Attempt, run.MaxAttempts})
+			out = append(out, summary(run))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")

@@ -53,7 +53,7 @@ func tablePrefix(t *testing.T, f fixture) {
 				return nil
 			},
 		}))
-		id, err := s.Enqueue(ctx, f.name, "same-key", time.Time{}, []byte(prefix))
+		id, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "same-key", Payload: []byte(prefix)})
 		check(t, err)
 		tenants = append(tenants, tenant{prefix, spec, id, s})
 	}
