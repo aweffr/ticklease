@@ -5,7 +5,9 @@
 
 **Go 1.25+ 的嵌入式定时任务库。** 业务进程共用一个 MySQL 或 PostgreSQL 数据库。每个实例都能生成、领取和恢复任务，无需独立调度服务、选主、Redis 或消息队列。
 
-核心库仅直接依赖 [robfig/cron v3](https://github.com/robfig/cron)，数据库连接池和驱动由应用提供。[并发与故障设计](DESIGN.md) · [可运行的 HTTP 示例](examples/web) · [双库集成测试](integration)
+**核心库没有外部 Go 模块依赖。** [内置解析器](internal/cron) 源自 robfig/cron v3.0.1，保留上游 MIT 许可。数据库连接池和驱动由应用提供。
+
+[并发与故障设计](DESIGN.md) · [可运行的 HTTP 示例](examples/web) · [双库集成测试](integration)
 
 ## 使用场景
 

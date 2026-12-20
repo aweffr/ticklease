@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/robfig/cron/v3"
+	"github.com/aweffr/ticklease/internal/cron"
 )
 
 // Dialect selects the schema and bind parameter syntax.
@@ -145,8 +145,7 @@ func (s *Scheduler) Register(j Job) error {
 	}
 	d := definition{Job: j, zone: loc}
 	if j.Cron != "" {
-		// Keep the time zone independent of the local machine. Also guard robfig's
-		// embedded time zone syntax from a missing space after the zone name.
+		// All replicas must use the explicit job time zone.
 		if clean(j.Cron) != j.Cron || strings.Contains(j.Cron, "TZ=") || len(j.Cron) > 240 || strings.TrimSpace(j.Cron) != j.Cron {
 			return errors.New("ticklease: invalid cron, specify TimeZone separately")
 		}

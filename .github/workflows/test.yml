@@ -47,15 +47,18 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: |
-            go.sum
+            go.mod
             integration/go.sum
             examples/web/go.sum
       - name: Check formatting
         run: |
           files="$(gofmt -l .)"
           if [ -n "$files" ]; then echo "$files"; exit 1; fi
-      - name: Unit tests
+      - name: Unit tests (no external modules)
+        env:
+          GOPROXY: 'off'
         run: |
+          test "$(go list -m all)" = github.com/aweffr/ticklease
           go vet ./...
           go test -race -count=1 ./...
       - name: MySQL and PostgreSQL integration tests
