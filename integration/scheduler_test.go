@@ -1,0 +1,432 @@
+package integration_test
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tl "github.com/aweffr/ticklease"
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// Use disposable databases. Each test creates a new job name and leaves its
+// history in place so a failed run can be inspected without reproducing it.
+type backend struct {
+	driver, env string
+	dialect     tl.Dialect
+}
+
+var databases = []backend{
+	{"mysql", "MYSQL_DSN", tl.MySQL},
+	{"pgx", "POSTGRES_DSN", tl.Postgres},
+}
+
+type fixture struct {
+	backend
+	db   *sql.DB
+	name string
+}
+
+func TestDatabases(t *testing.T) {
+	for _, b := range databases {
+		t.Run(b.driver, func(t *testing.T) {
+			if os.Getenv(b.env) == "" {
+				t.Skipf("set %s to run integration tests", b.env)
+			}
+			t.Parallel()
+			db, err := sql.Open(b.driver, os.Getenv(b.env))
+			check(t, err)
+			t.Cleanup(func() { db.Close() })
+			s, err := tl.New(db, b.dialect, tl.Config{})
+			check(t, err)
+			check(t, s.Migrate(t.Context()))
+			check(t, s.Migrate(t.Context()))
+			run := func(name string, test func(*testing.T, fixture)) {
+				t.Run(name, func(t *testing.T) {
+					test(t, fixture{b, db, "test-" + strings.ToLower(rand.Text())})
+				})
+			}
+			run("competing_replicas", contention)
+			run("cron", cron)
+			run("failure_policy", retries)
+			run("transaction", transactional)
+			run("downtime_and_overlap", downtime)
+			run("shutdown_success", shutdownSuccess)
+			run("timeout", timeout)
+			run("shutdown_and_restart", shutdown)
+			run("stale_owner", staleOwner)
+			run("crash_and_recover", func(t *testing.T, f fixture) { crash(t, f, 2) })
+			run("crash_on_last_attempt", func(t *testing.T, f fixture) { crash(t, f, 1) })
+		})
+	}
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+const lease = 900 * time.Millisecond
+
+func (f fixture) node(t *testing.T, id string, job tl.Job) *tl.Scheduler {
+	t.Helper()
+	s, err := tl.New(f.db, f.dialect, tl.Config{
+		WorkerID: id, PollInterval: 25 * time.Millisecond, Concurrency: 2, Lease: lease,
+	})
+	check(t, err)
+	check(t, s.Register(job))
+	return s
+}
+
+// Stop and join workers before the next subtest shares the same database.
+func start(t *testing.T, s *tl.Scheduler) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not stop after cancellation")
+		}
+	})
+	t.Cleanup(stop)
+	return stop
+}
+
+func eventually(t *testing.T, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatal("timed out waiting for durable state")
+}
+
+func finished(t *testing.T, s *tl.Scheduler, id, status string, attempts ...string) {
+	t.Helper()
+	var run tl.Run
+	eventually(t, func() bool {
+		var err error
+		run, err = s.GetRun(t.Context(), id)
+		check(t, err)
+		return run.Status == "succeeded" || run.Status == "failed"
+	})
+	if run.Status != status || run.Attempt != len(attempts) || (status == "failed" && run.LastError == "") {
+		t.Fatalf("want %s after %d attempts, got %+v", status, len(attempts), run)
+	}
+	history, err := s.Attempts(t.Context(), id)
+	check(t, err)
+	if len(history) != len(attempts) {
+		t.Fatalf("expected %v, got %+v", attempts, history)
+	}
+	for i, a := range history {
+		if a.Number != i+1 || a.Status != attempts[i] || a.WorkerID == "" || (a.Status == "failed" && a.Error == "") {
+			t.Fatalf("expected %v, got %+v", attempts, history)
+		}
+	}
+}
+
+func contention(t *testing.T, f fixture) {
+	at := time.Now().UTC().Truncate(time.Millisecond).Add(250 * time.Millisecond)
+	var calls atomic.Int32
+	job := tl.Job{Name: f.name, MaxAttempts: 3, Handler: func(ctx context.Context, task tl.Task) error {
+		calls.Add(1)
+		if task.Name != f.name || string(task.Payload) != "hello" || !task.ScheduledAt.Equal(at) || time.Now().Before(at) {
+			return errors.New("unexpected task")
+		}
+		// Cross two full leases with other workers polling for takeovers.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * lease):
+			return nil
+		}
+	}}
+	const count = 5
+	var nodes [count]*tl.Scheduler
+	var ids [count]string
+	var errs [count]error
+	var wg sync.WaitGroup
+	barrier := make(chan struct{})
+	for i := range count {
+		nodes[i] = f.node(t, fmt.Sprintf("node-%d", i), job)
+		start(t, nodes[i])
+		wg.Go(func() {
+			<-barrier
+			ids[i], errs[i] = nodes[i].Enqueue(t.Context(), f.name, "idem", at, []byte("hello"))
+		})
+	}
+	close(barrier)
+	wg.Wait()
+	for i := range count {
+		check(t, errs[i])
+		if ids[i] == "" || ids[i] != ids[0] {
+			t.Fatalf("different run IDs for one key: %q", ids)
+		}
+	}
+	finished(t, nodes[0], ids[0], "succeeded", "succeeded")
+	id, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at, []byte("hello"))
+	check(t, err)
+	if _, err := nodes[0].Enqueue(t.Context(), f.name, "idem", at, []byte("different")); !errors.Is(err, tl.ErrConflict) {
+		t.Fatalf("changed payload with same key: %v", err)
+	}
+	runs, err := nodes[0].Runs(t.Context(), f.name, 10)
+	check(t, err)
+	if id != ids[0] || len(runs) != 1 || calls.Load() != 1 {
+		t.Fatalf("duplicate execution: runs=%+v calls=%d", runs, calls.Load())
+	}
+}
+
+func cron(t *testing.T, f fixture) {
+	var mu sync.Mutex
+	calls := map[int64]int{}
+	job := tl.Job{Name: f.name, Cron: "@every 1s", MaxAttempts: 2, Handler: func(ctx context.Context, task tl.Task) error {
+		mu.Lock()
+		calls[task.ScheduledAt.UnixMilli()]++
+		mu.Unlock()
+		return nil
+	}}
+	var s *tl.Scheduler
+	for i := range 3 {
+		s = f.node(t, fmt.Sprintf("node-%d", i), job)
+		start(t, s)
+	}
+	eventually(t, func() bool {
+		runs, err := s.Runs(t.Context(), f.name, 10)
+		check(t, err)
+		mu.Lock()
+		defer mu.Unlock()
+		seen := map[int64]bool{}
+		for _, run := range runs {
+			if run.Status != "succeeded" {
+				continue
+			}
+			at := run.ScheduledAt.UnixMilli()
+			if seen[at] || calls[at] != 1 {
+				t.Fatalf("tick %d: runs=%+v calls=%v", at, runs, calls)
+			}
+			seen[at] = true
+		}
+		return len(seen) >= 2
+	})
+}
+
+func retries(t *testing.T, f fixture) {
+	job := tl.Job{Name: f.name, MaxAttempts: 3, RetryDelay: 100 * time.Millisecond, Handler: func(ctx context.Context, task tl.Task) error {
+		switch string(task.Payload) {
+		case "permanent":
+			return tl.Permanent(errors.New("bad input"))
+		case "recover":
+			if task.Attempt == 1 {
+				panic("temporary panic")
+			}
+			if task.Attempt == 3 {
+				return nil
+			}
+		}
+		return errors.New("transient failure")
+	}}
+	s := f.node(t, "first", job)
+	start(t, s)
+	start(t, f.node(t, "second", job))
+	for _, tc := range []struct {
+		key, status string
+		attempts    []string
+	}{
+		{"permanent", "failed", []string{"failed"}},
+		{"recover", "succeeded", []string{"failed", "failed", "succeeded"}},
+		{"exhaust", "failed", []string{"failed", "failed", "failed"}},
+	} {
+		id, err := s.Enqueue(t.Context(), f.name, tc.key, time.Now(), []byte(tc.key))
+		check(t, err)
+		finished(t, s, id, tc.status, tc.attempts...)
+	}
+}
+
+// A subprocess exits in the handler without running any deferred cleanup.
+const crashExit = 73
+
+func TestCrashChild(t *testing.T) {
+	name := os.Getenv("TICKLEASE_CRASH_JOB")
+	if name == "" {
+		t.Skip("subprocess only")
+	}
+	for _, b := range databases {
+		if b.driver != os.Getenv("TICKLEASE_CRASH_DRIVER") {
+			continue
+		}
+		db, err := sql.Open(b.driver, os.Getenv(b.env))
+		check(t, err)
+		defer db.Close()
+		f := fixture{b, db, name}
+		s := f.node(t, "crashed", tl.Job{Name: name, MaxAttempts: 2, Handler: func(context.Context, tl.Task) error {
+			os.Exit(crashExit)
+			return nil
+		}})
+		check(t, s.Run(t.Context()))
+	}
+	t.Fatal("child never reached the handler")
+}
+
+func crash(t *testing.T, f fixture, maxAttempts int) {
+	var calls atomic.Int32
+	job := tl.Job{Name: f.name, MaxAttempts: maxAttempts, Handler: func(ctx context.Context, task tl.Task) error {
+		calls.Add(1)
+		return nil
+	}}
+	survivor := f.node(t, "survivor", job)
+	id, err := survivor.Enqueue(t.Context(), f.name, "crash", time.Now(), nil)
+	check(t, err)
+	exe, err := os.Executable()
+	check(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCrashChild$")
+	cmd.Env = append(os.Environ(), "TICKLEASE_CRASH_JOB="+f.name, "TICKLEASE_CRASH_DRIVER="+f.driver)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	run, err := survivor.GetRun(t.Context(), id)
+	check(t, err)
+	if run.Status != "running" || run.Attempt != 1 || run.MaxAttempts != maxAttempts {
+		t.Fatalf("crash did not leave the expected durable claim: %+v", run)
+	}
+	start(t, survivor)
+	if maxAttempts == 1 {
+		finished(t, survivor, id, "failed", "expired")
+	} else {
+		finished(t, survivor, id, "succeeded", "expired", "succeeded")
+	}
+	if got := int(calls.Load()); got != maxAttempts-1 {
+		t.Fatalf("survivor executed %d times after one crashed claim, budget is %d", got, maxAttempts)
+	}
+}
+
+func shutdown(t *testing.T, f fixture) {
+	entered := make(chan struct{}, 1)
+	job := tl.Job{Name: f.name, MaxAttempts: 2, RetryDelay: 50 * time.Millisecond, Handler: func(ctx context.Context, task tl.Task) error {
+		if task.Attempt == 1 {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}}
+	first := f.node(t, "first", job)
+	id, err := first.Enqueue(t.Context(), f.name, "shutdown", time.Now(), nil)
+	check(t, err)
+	stop := start(t, first)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	stop()
+	second := f.node(t, "second", job)
+	start(t, second)
+	finished(t, second, id, "succeeded", "failed", "succeeded")
+}
+
+// Hold the first worker's only connection while its handler is running.
+// This prevents renewal without disrupting the survivor's connection pool.
+// Both nodes deliberately reuse the same WorkerID. A stale failure must not
+// overwrite the next claim even when the owner names match.
+func staleOwner(t *testing.T, f fixture) {
+	isolated, err := sql.Open(f.driver, os.Getenv(f.env))
+	check(t, err)
+	isolated.SetMaxOpenConns(1)
+	t.Cleanup(func() { isolated.Close() })
+	old := f
+	old.db = isolated
+	ready := make(chan error, 1)
+	release := make(chan struct{})
+	takeover := make(chan struct{}, 1)
+	finish := make(chan struct{})
+	job := tl.Job{Name: f.name, MaxAttempts: 2, Handler: func(ctx context.Context, task tl.Task) error {
+		if task.Attempt == 2 {
+			takeover <- struct{}{}
+			select {
+			case <-finish:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		conn, err := isolated.Conn(ctx)
+		ready <- err
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		<-release
+		return tl.Permanent(errors.New("stale result"))
+	}}
+	first := old.node(t, "same-owner", job)
+	id, err := first.Enqueue(t.Context(), f.name, "stale", time.Now(), nil)
+	check(t, err)
+	stop := start(t, first)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	select {
+	case err := <-ready:
+		check(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first worker did not acquire connection")
+	}
+	second := f.node(t, "same-owner", job)
+	start(t, second)
+	select {
+	case <-takeover:
+	case <-time.After(6 * time.Second):
+		t.Fatal("survivor did not reclaim expired work")
+	}
+	unblock()
+	stop()
+	run, err := second.GetRun(t.Context(), id)
+	check(t, err)
+	if run.Status != "running" || run.Attempt != 2 {
+		t.Fatalf("stale result overwrote successor: %+v", run)
+	}
+	close(finish)
+	finished(t, second, id, "succeeded", "expired", "succeeded")
+}
+
+func timeout(t *testing.T, f fixture) {
+	job := tl.Job{Name: f.name, MaxAttempts: 2, Timeout: 100 * time.Millisecond, RetryDelay: 25 * time.Millisecond, Handler: func(ctx context.Context, task tl.Task) error {
+		if task.Attempt == 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+				return tl.Permanent(errors.New("no deadline"))
+			}
+		}
+		return nil
+	}}
+	s := f.node(t, "timeout", job)
+	id, err := s.Enqueue(t.Context(), f.name, "timeout", time.Now(), nil)
+	check(t, err)
+	start(t, s)
+	finished(t, s, id, "succeeded", "failed", "succeeded")
+}

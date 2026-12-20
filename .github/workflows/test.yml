@@ -1,0 +1,73 @@
+name: Go tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.25.x', 'stable']
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: ticklease
+          MYSQL_USER: ticklease
+          MYSQL_PASSWORD: test
+          MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uticklease -ptest"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ticklease
+          POSTGRES_USER: ticklease
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U ticklease"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: |
+            go.sum
+            integration/go.sum
+            examples/web/go.sum
+      - name: Check formatting
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+      - name: Unit tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: MySQL and PostgreSQL integration tests
+        working-directory: integration
+        env:
+          MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
+          POSTGRES_DSN: postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
+        run: |
+          go vet ./...
+          go test -race -count=1 -v ./...
+      - name: Web example
+        working-directory: examples/web
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...

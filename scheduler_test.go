@@ -1,0 +1,134 @@
+package ticklease
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+	_ "time/tzdata"
+	"unicode/utf8"
+)
+
+func noop(context.Context, Task) error { return nil }
+
+func TestValidation(t *testing.T) {
+	db := new(sql.DB)
+	for _, c := range []Config{{Concurrency: -1}, {Lease: time.Millisecond}, {PollInterval: -time.Second}, {WorkerID: "a\x00"}} {
+		if _, err := New(db, MySQL, c); err == nil {
+			t.Errorf("accepted %+v", c)
+		}
+	}
+	if _, err := New(db, "other", Config{}); err == nil {
+		t.Fatal("accepted invalid dialect")
+	}
+	s, err := New(db, Postgres, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []Job{
+		{Name: "foo"}, {Name: "bad name", Handler: noop},
+		{Name: "foo", Cron: "@every 0s", Handler: noop},
+		{Name: "foo", Cron: "@every 1.1s", Handler: noop},
+		{Name: "foo", Cron: "1 2 30 2 *", Handler: noop},
+		{Name: "foo", Cron: "CRON_TZ=UTC", Handler: noop},
+		{Name: "foo", Cron: "0 0 0 * * *", Handler: noop},
+		{Name: "foo", TimeZone: "Local", Handler: noop},
+		{Name: "foo", MaxAttempts: -1, Handler: noop},
+	} {
+		if err := s.Register(j); err == nil {
+			t.Errorf("accepted %+v", j)
+		}
+	}
+	j := Job{Name: "foo", Handler: noop}
+	if err := s.Register(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Register(j); err == nil {
+		t.Error("duplicate registration")
+	}
+	if _, err := s.Enqueue(t.Context(), "foo", "big", time.Time{}, make([]byte, 49150)); err == nil {
+		t.Error("oversized payload")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Run(ctx); err == nil {
+		t.Error("second Run")
+	}
+}
+
+func TestSchedules(t *testing.T) {
+	s, _ := New(new(sql.DB), MySQL, Config{})
+	for _, j := range []Job{{Name: "report", Cron: "0 8 * * *", TimeZone: "Asia/Shanghai", Handler: noop}, {Name: "poll", Cron: "@every 10s", Handler: noop}} {
+		if err := s.Register(j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if next := s.jobs["report"].next(at); !next.Equal(at.AddDate(0, 0, 1)) {
+		t.Fatal(next)
+	}
+	d := s.jobs["poll"]
+	for _, seconds := range []int{0, 1, 9, 10, 11, 901, 1234567} {
+		got := d.advance(at.UnixMilli(), at.Add(time.Duration(seconds)*time.Second+time.Millisecond))
+		want := at.Add(time.Duration(seconds/10+1) * 10 * time.Second)
+		if !got.Equal(want) {
+			t.Errorf("late by %ds: %s want %s", seconds, got, want)
+		}
+	}
+}
+
+func TestBudget(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Fatal("nil wrapped")
+	}
+	for max := 1; max <= 10; max++ {
+		for n := 1; n <= max; n++ {
+			r := candidate{attempt: n, maxAttempts: max, retryMS: 50}
+			e := errors.New("temporary")
+			for _, expired := range []bool{true, false} {
+				o := decide(r, e, expired, 100)
+				if expired != (o.attempt == "expired") {
+					t.Fatalf("%+v", o)
+				}
+				if n < max && (o.run != "pending" || o.available != 150 || o.finished != 0) {
+					t.Fatal(o)
+				}
+				if n == max && (o.run != "failed" || o.finished != 100) {
+					t.Fatal(o)
+				}
+			}
+			if o := decide(r, fmt.Errorf("wrapped: %w", Permanent(e)), false, 100); o.run != "failed" {
+				t.Fatal(o)
+			}
+			if o := decide(r, nil, false, 100); o.run != "succeeded" || o.finished != 100 {
+				t.Fatal(o)
+			}
+		}
+	}
+}
+
+func TestPortableSQLAndErrors(t *testing.T) {
+	q := "UPDATE x SET a=? WHERE b=?"
+	for _, tc := range []struct {
+		d    Dialect
+		want string
+	}{{MySQL, q}, {Postgres, "UPDATE x SET a=$1 WHERE b=$2"}} {
+		s, _ := New(new(sql.DB), tc.d, Config{})
+		if got := s.bind(q); got != tc.want {
+			t.Fatal(got)
+		}
+	}
+	got := clean("\x00\xff" + strings.Repeat("中", 2000))
+	if !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > 4096 {
+		t.Fatal("invalid error text")
+	}
+	if runID("once", "a", "42") == runID("cron", "a", "42") {
+		t.Fatal("key spaces overlap")
+	}
+}

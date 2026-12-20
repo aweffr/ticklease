@@ -1,0 +1,152 @@
+package integration_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tl "github.com/aweffr/ticklease"
+)
+
+func transactional(t *testing.T, f fixture) {
+	ctx := t.Context()
+	var count atomic.Int32
+	job := tl.Job{Name: f.name, Handler: func(_ context.Context, task tl.Task) error {
+		count.Add(1)
+		if string(task.Payload) != "hello" {
+			return errors.New("bad payload")
+		}
+		return nil
+	}}
+	s := f.node(t, "writer", job)
+	tx, err := f.db.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	id, err := s.EnqueueTx(ctx, tx, f.name, "key", time.Time{}, []byte("hello"))
+	check(t, err)
+	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("uncommitted run visible", err)
+	}
+	check(t, tx.Rollback())
+	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("rollback left a run", err)
+	}
+	tx2, err := f.db.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx2.Rollback()
+	id2, err := s.EnqueueTx(ctx, tx2, f.name, "key", time.Time{}, []byte("hello"))
+	check(t, err)
+	check(t, tx2.Commit())
+	if id2 != id {
+		t.Fatal("key changed across rollback")
+	}
+	if _, err := s.Enqueue(ctx, f.name, "key", time.Time{}, []byte("different")); !errors.Is(err, tl.ErrConflict) {
+		t.Fatalf("want conflict: %v", err)
+	}
+	start(t, s)
+	finished(t, s, id, "succeeded", "succeeded")
+	if count.Load() != 1 {
+		t.Fatal("wrong invocation count")
+	}
+}
+
+func downtime(t *testing.T, f fixture) {
+	ctx := t.Context()
+	seen := make(chan tl.Task, 2)
+	block := make(chan struct{})
+	job := tl.Job{Name: f.name, Cron: "@every 1h", Handler: func(ctx context.Context, j tl.Task) error {
+		select {
+		case seen <- j:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-block:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	first := f.node(t, "init", job)
+	stop := start(t, first)
+	query := "SELECT next_ms FROM tl_schedules WHERE name=?"
+	update := "UPDATE tl_schedules SET next_ms=? WHERE name=?"
+	if f.dialect == tl.Postgres {
+		query = "SELECT next_ms FROM tl_schedules WHERE name=$1"
+		update = "UPDATE tl_schedules SET next_ms=$1 WHERE name=$2"
+	}
+	var next int64
+	eventually(t, func() bool { return f.db.QueryRowContext(ctx, query, f.name).Scan(&next) == nil })
+	stop()
+	conflict := job
+	conflict.Cron = "@every 2h"
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := f.node(t, "conflict", conflict).Run(short); err == nil || !strings.Contains(err.Error(), "schedule conflict") {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+	// An outage spanning four instants. The next deadline remains on phase.
+	old := time.Now().UTC().Truncate(time.Second).Add(-3*time.Hour - 10*time.Minute)
+	_, err := f.db.ExecContext(ctx, update, old.UnixMilli(), f.name)
+	check(t, err)
+	s := f.node(t, "a", job)
+	start(t, s)
+	start(t, f.node(t, "b", job))
+	var task tl.Task
+	select {
+	case task = <-seen:
+	case <-time.After(4 * time.Second):
+		t.Fatal("did not catch up")
+	}
+	if !task.ScheduledAt.Equal(old) {
+		t.Fatalf("got %v, want %v", task.ScheduledAt, old)
+	}
+	check(t, f.db.QueryRowContext(ctx, query, f.name).Scan(&next))
+	if next != old.Add(4*time.Hour).UnixMilli() {
+		t.Fatal("misfire drift")
+	}
+	// Force another occurrence due while this one is still running.
+	_, err = f.db.ExecContext(ctx, update, time.Now().Add(-time.Second).UnixMilli(), f.name)
+	check(t, err)
+	select {
+	case <-seen:
+		t.Fatal("overlap")
+	case <-time.After(250 * time.Millisecond):
+	}
+	runs, err := s.Runs(ctx, f.name, 20)
+	check(t, err)
+	if len(runs) != 1 {
+		t.Fatal("extra occurrences", runs)
+	}
+	close(block)
+	finished(t, s, task.RunID, "succeeded", "succeeded")
+	select {
+	case second := <-seen:
+		finished(t, s, second.RunID, "succeeded", "succeeded")
+	case <-time.After(4 * time.Second):
+		t.Fatal("schedule stuck after completion")
+	}
+}
+
+func shutdownSuccess(t *testing.T, f fixture) {
+	entered := make(chan struct{})
+	s := f.node(t, "stopping", tl.Job{Name: f.name, MaxAttempts: 1, Handler: func(ctx context.Context, task tl.Task) error {
+		close(entered)
+		<-ctx.Done()
+		return nil // already committed a business effect
+	}})
+	id, err := s.Enqueue(t.Context(), f.name, "committed", time.Time{}, nil)
+	check(t, err)
+	stop := start(t, s)
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("not started")
+	}
+	stop()
+	finished(t, s, id, "succeeded", "succeeded")
+}
