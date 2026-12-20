@@ -96,7 +96,12 @@ func ExampleScheduler_EnqueueTx() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	expiresAt := time.Now().Add(30 * time.Minute) // Keep this value across retries.
+	now, err := s.Now(ctx) // Read from the database before opening the transaction.
+	if err != nil {
+		slog.Error("read database time", "error", err)
+		return
+	}
+	expiresAt := now.Add(30 * time.Minute) // Keep this value across retries.
 	runID, err := createOrder(ctx, "order-42", expiresAt)
 	if err != nil {
 		slog.Error("create order", "error", err)

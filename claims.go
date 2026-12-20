@@ -20,13 +20,12 @@ type candidate struct {
 type claim struct {
 	candidate
 	task  Task
-	until int64
+	until time.Time // local monotonic safety deadline, never stored or compared to database timestamps
 }
 
 // Candidate reads don't hold locks. Only the conditional UPDATE can win.
 func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan struct{}, wg *sync.WaitGroup) error {
-	now := time.Now().UnixMilli()
-	in, args := filter(names, now)
+	in, args := filter(names)
 	// Separate scans let expired leases reach a terminal state even if this
 	// process's handler slots are all occupied.
 	for _, state := range []string{StatusRunning, StatusPending} {
@@ -35,7 +34,7 @@ func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan str
 		}
 		read, cancel := s.operation(ctx)
 		rows, err := s.db.QueryContext(read, s.bind(`SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
- FROM tl_runs WHERE name IN `+in+` AND available_ms<=? AND status=? ORDER BY available_ms,id LIMIT 64`), append(args, state)...)
+ FROM tl_runs WHERE name IN `+in+` AND available_ms<=@now_ms AND status=? ORDER BY available_ms,id LIMIT 64`), append(args, state)...)
 		if err != nil {
 			cancel()
 			return err
@@ -94,17 +93,17 @@ func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
 	c.attempt++
 	c.task = Task{RunID: r.id, Name: r.name, Attempt: c.attempt, ScheduledAt: time.UnixMilli(r.at).UTC()}
 	err := s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		now := time.Now()
-		c.until = now.Add(s.cfg.Lease).UnixMilli()
+		c.until = s.leaseDeadline()
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_runs
- SET status='running',attempt=attempt+1,available_ms=?,worker_id=?
- WHERE id=? AND status='pending' AND attempt=? AND attempt<max_attempts AND available_ms<=?`),
-			c.until, s.cfg.WorkerID, r.id, r.attempt, now.UnixMilli()))
+ SET status='running',attempt=attempt+1,available_ms=@now_ms+?,worker_id=?
+ WHERE id=? AND status='pending' AND attempt=? AND attempt<max_attempts AND available_ms<=@now_ms`),
+			s.cfg.Lease.Milliseconds(), s.cfg.WorkerID, r.id, r.attempt))
 		if err != nil {
 			return err
 		}
 		var payload string
-		if err := tx.QueryRowContext(ctx, s.bind("SELECT payload FROM tl_runs WHERE id=?"), r.id).Scan(&payload); err != nil {
+		var expiry int64
+		if err := tx.QueryRowContext(ctx, s.bind("SELECT payload,available_ms FROM tl_runs WHERE id=?"), r.id).Scan(&payload, &expiry); err != nil {
 			return err
 		}
 		c.task.Payload, err = base64.StdEncoding.DecodeString(payload)
@@ -112,16 +111,40 @@ func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, s.bind(`INSERT INTO tl_attempts
- (run_id,num,worker_id,status,error_text,started_ms,finished_ms) VALUES (?,?,?,'running','',?,0)`), r.id, c.attempt, s.cfg.WorkerID, now.UnixMilli())
+ (run_id,num,worker_id,status,error_text,started_ms,finished_ms) VALUES (?,?,?,'running','',?,0)`), r.id, c.attempt, s.cfg.WorkerID, expiry-s.cfg.Lease.Milliseconds())
 		return err
 	})
 	return c, err
 }
 
-func (s *Scheduler) renew(ctx context.Context, c claim, now time.Time) error {
-	return exactlyOne(s.db.ExecContext(ctx, s.bind(`UPDATE tl_runs SET available_ms=?
- WHERE id=? AND attempt=? AND status='running' AND worker_id=? AND available_ms>?`),
-		now.Add(s.cfg.Lease).UnixMilli(), c.id, c.attempt, s.cfg.WorkerID, now.UnixMilli()))
+// Lock only the claimed row, never a batch or a handler. Read the clock in
+// a subsequent statement: a blocked statement's timestamp predates its wait.
+func (s *Scheduler) lockClaim(ctx context.Context, tx *sql.Tx, r candidate) error {
+	var one int
+	err := tx.QueryRowContext(ctx, s.bind(`SELECT 1 FROM tl_runs
+ WHERE id=? AND status='running' AND attempt=? FOR UPDATE`), r.id, r.attempt).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errLost
+	}
+	return err
+}
+
+func (s *Scheduler) renew(ctx context.Context, c claim) (time.Time, error) {
+	var next time.Time
+	err := s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.lockClaim(ctx, tx, c.candidate); err != nil {
+			return err
+		}
+		// Measure from the renewal statement, excluding the row lock wait.
+		// Otherwise a long wait can schedule another renewal in the same ms.
+		next = s.leaseDeadline()
+		lease := s.cfg.Lease.Milliseconds()
+		return exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_runs SET available_ms=@now_ms+?
+ WHERE id=? AND attempt=? AND status='running' AND worker_id=?
+ AND available_ms>@now_ms AND available_ms<@now_ms+?`),
+			lease, c.id, c.attempt, s.cfg.WorkerID, lease))
+	})
+	return next, err
 }
 
 func clean(msg string) string {
@@ -166,12 +189,18 @@ func decide(r candidate, err error, expired bool, now int64) outcome {
 // processes happen to use the same WorkerID.
 func (s *Scheduler) resolve(ctx context.Context, r candidate, result error, expired bool) error {
 	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		now := time.Now().UnixMilli()
+		if err := s.lockClaim(ctx, tx, r); err != nil {
+			return err
+		}
+		var now int64
+		if err := tx.QueryRowContext(ctx, s.bind("SELECT @now_ms")).Scan(&now); err != nil {
+			return err
+		}
 		o := decide(r, result, expired, now)
-		guard := " AND available_ms>? AND worker_id=?"
-		args := []any{o.run, o.available, o.finished, o.message, r.id, r.attempt, now}
+		guard := " AND available_ms>@now_ms AND worker_id=?"
+		args := []any{o.run, o.available, o.finished, o.message, r.id, r.attempt}
 		if expired {
-			guard = " AND available_ms<=?"
+			guard = " AND available_ms<=@now_ms"
 		} else {
 			args = append(args, s.cfg.WorkerID)
 		}

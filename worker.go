@@ -30,43 +30,49 @@ func invoke(ctx context.Context, fn func(context.Context, Task) error, t Task) (
 	return summary
 }
 
+// Start measuring before the database statement. Round down by another
+// millisecond to cover the database's timestamp truncation. The monotonic
+// reading only limits local work; SQL always decides ownership.
+func (s *Scheduler) leaseDeadline() time.Time {
+	return time.Now().Add(s.cfg.Lease.Truncate(time.Millisecond) - time.Millisecond)
+}
+
 // heartbeat only extends a currently held lease. If ownership is uncertain,
 // stop the handler and let the database arbitrate recovery.
 func (s *Scheduler) heartbeat(ctx context.Context, c claim, stop context.CancelCauseFunc) {
 	// Account for time spent claiming the row or waiting for a renewal.
 	lead := s.cfg.Lease - s.cfg.Lease/3
 	until := c.until
-	timer := time.NewTimer(time.Until(time.UnixMilli(until).Add(-lead)))
+	timer := time.NewTimer(time.Until(until.Add(-lead)))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			now := time.Now()
-			if now.UnixMilli() >= until {
+			if time.Until(until) <= 0 {
 				stop(errLost)
 				return
 			}
-			call, cancel := context.WithDeadline(ctx, time.UnixMilli(until))
-			err := s.renew(call, c, now)
+			call, cancel := context.WithDeadline(ctx, until)
+			next, err := s.renew(call, c)
 			cancel()
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil || time.Now().UnixMilli() >= until {
+			if err != nil || time.Until(until) <= 0 {
 				stop(errLost)
 				s.report(context.WithoutCancel(ctx), "renew "+c.id, err)
 				return
 			}
-			until = now.Add(s.cfg.Lease).UnixMilli()
-			timer.Reset(time.Until(time.UnixMilli(until).Add(-lead)))
+			until = next
+			timer.Reset(time.Until(until.Add(-lead)))
 		}
 	}
 }
 
 func (s *Scheduler) execute(parent context.Context, c claim) {
-	if time.Now().UnixMilli() >= c.until {
+	if time.Until(c.until) <= 0 {
 		return
 	}
 	deadline := time.Now().Add(time.Duration(c.timeoutMS) * time.Millisecond)
@@ -79,7 +85,7 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	result := invoke(taskCtx, s.jobs[c.name].Handler, c.task)
 	// Don't turn an acknowledged success into a failure just because the
 	// process received a shutdown signal immediately after the effect.
-	if !time.Now().Before(deadline) && result == nil {
+	if time.Until(deadline) <= 0 && result == nil {
 		result = context.DeadlineExceeded
 	}
 	stop(nil)

@@ -20,7 +20,7 @@ func blockedCandidate(t *testing.T, f fixture) {
 		seen <- task.RunID
 		return nil
 	}})
-	first, err := s.Enqueue(ctx, f.name, "first", time.Now().Add(-time.Minute), nil)
+	first, err := s.Enqueue(ctx, f.name, "first", f.now(t).Add(-time.Minute), nil)
 	check(t, err)
 	second, err := s.Enqueue(ctx, f.name, "second", time.Time{}, nil)
 	check(t, err)
@@ -144,7 +144,7 @@ func downtime(t *testing.T, f fixture) {
 		t.Fatalf("expected conflict, got %v", err)
 	}
 	// An outage spanning four instants. The next deadline remains on phase.
-	old := time.Now().UTC().Truncate(time.Second).Add(-3*time.Hour - 10*time.Minute)
+	old := f.now(t).Truncate(time.Second).Add(-3*time.Hour - 10*time.Minute)
 	_, err := f.db.ExecContext(ctx, update, old.UnixMilli(), f.name)
 	check(t, err)
 	s := f.node(t, "a", job)
@@ -164,7 +164,7 @@ func downtime(t *testing.T, f fixture) {
 		t.Fatal("misfire drift")
 	}
 	// Force another occurrence due while this one is still running.
-	_, err = f.db.ExecContext(ctx, update, time.Now().Add(-time.Second).UnixMilli(), f.name)
+	_, err = f.db.ExecContext(ctx, update, f.now(t).Add(-time.Second).UnixMilli(), f.name)
 	check(t, err)
 	select {
 	case <-seen:

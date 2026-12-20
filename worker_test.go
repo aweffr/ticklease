@@ -57,7 +57,7 @@ func TestDelayedClaimCancelsAtOriginalExpiry(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancelCause(t.Context())
 		defer cancel(nil)
-		c := claim{until: time.Now().Add(10 * time.Millisecond).UnixMilli()}
+		c := claim{until: time.Now().Add(10 * time.Millisecond)}
 		go s.heartbeat(ctx, c, cancel)
 		time.Sleep(11 * time.Millisecond)
 		synctest.Wait()

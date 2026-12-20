@@ -14,7 +14,7 @@ import (
 
 func tablePrefix(t *testing.T, f fixture) {
 	ctx := t.Context()
-	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	at := f.now(t).Truncate(time.Second).Add(-time.Minute)
 	type tenant struct {
 		prefix, spec, id string
 		s                *tl.Scheduler

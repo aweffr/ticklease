@@ -33,7 +33,7 @@ const (
 // concurrent handlers, a generated worker ID, and slog.Default().
 type Config struct {
 	PollInterval time.Duration // At least 1 ms.
-	Lease        time.Duration // At least 300 ms. Allow for clock skew and database latency.
+	Lease        time.Duration // At least 300 ms. Allow for database latency and scheduler pauses.
 	Concurrency  int           // Maximum concurrent handlers per process (1..1024).
 	WorkerID     string        // Optional diagnostic ID, up to 128 UTF-8 bytes.
 	Logger       *slog.Logger
@@ -186,7 +186,9 @@ func (s *Scheduler) Register(j Job) error {
 		if err != nil {
 			return fmt.Errorf("ticklease: cron for %q: %w", j.Name, err)
 		}
-		if d.next(time.Now()).IsZero() {
+		// Validate calendar feasibility offline. Only Run chooses the real
+		// first occurrence, from the database clock and the job's time zone.
+		if d.plan.Next(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
 			return fmt.Errorf("ticklease: cron for %q has no next occurrence", j.Name)
 		}
 	}

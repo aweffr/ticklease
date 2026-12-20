@@ -13,7 +13,7 @@ import (
 // schedule time that differs from the original time at millisecond resolution.
 var ErrConflict = errors.New("ticklease: conflicting use of an enqueue key")
 
-// Enqueue schedules a one-shot run. A zero time means now. Retrying with the
+// Enqueue schedules a one-shot run. A zero time uses database time. Retrying with the
 // same name and key returns the original ID, even after completion. A key is
 // scoped to a job name and must be non-empty. Payloads are limited to 49,149 bytes.
 // Reuse the same payload and explicit time across retries to avoid ErrConflict.
@@ -47,17 +47,13 @@ func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, a
 	}
 	id := s.runID("once", name, key)
 	data := base64.StdEncoding.EncodeToString(payload)
-	ms := at.UnixMilli()
-	if at.IsZero() {
-		ms = time.Now().UnixMilli()
-	}
 	if tx != nil {
-		if err := s.insert(ctx, tx, d, id, ms, 0, data); err != nil {
+		if err := s.insert(ctx, tx, d, id, at, 0, data); err != nil {
 			return "", err
 		}
 		return id, nil
 	}
-	err := s.insert(ctx, s.db, d, id, ms, 0, data)
+	err := s.insert(ctx, s.db, d, id, at, 0, data)
 	if err == nil {
 		return id, nil
 	}
@@ -69,7 +65,7 @@ func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, a
 	if lookup != nil {
 		return "", err
 	}
-	if data != stored || (!at.IsZero() && scheduled != ms) {
+	if data != stored || (!at.IsZero() && scheduled != at.UnixMilli()) {
 		return "", ErrConflict
 	}
 	return id, nil

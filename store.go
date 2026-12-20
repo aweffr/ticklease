@@ -74,6 +74,24 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 	return rows.Close()
 }
 
+// Now reads the writable database's current time in UTC at millisecond
+// precision. Use it to compute an explicit deadline without the host clock.
+// For immediate enqueue, pass time.Time{} instead (also inside EnqueueTx).
+func (s *Scheduler) Now(ctx context.Context) (time.Time, error) {
+	var ms int64
+	if err := s.db.QueryRowContext(ctx, s.bind("SELECT @now_ms")).Scan(&ms); err != nil {
+		return time.Time{}, fmt.Errorf("ticklease: read database clock: %w", err)
+	}
+	return time.UnixMilli(ms).UTC(), nil
+}
+
+// Both expressions are constant within a statement, independent of the
+// session's time zone, and advance even inside a long-running transaction.
+const (
+	mysqlMillis    = "(TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',UTC_TIMESTAMP(6)) DIV 1000)"
+	postgresMillis = "CAST(FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000) AS BIGINT)"
+)
+
 // Only internal SQL templates pass through bind. None contain quoted '?'.
 func (s *Scheduler) bind(q string) string {
 	// tl_ is reserved for our table and index identifiers in these templates.
@@ -82,8 +100,9 @@ func (s *Scheduler) bind(q string) string {
 		q = strings.ReplaceAll(q, "tl_", s.cfg.TablePrefix+"_tl_")
 	}
 	if s.dialect == MySQL {
-		return q
+		return strings.ReplaceAll(q, "@now_ms", mysqlMillis)
 	}
+	q = strings.ReplaceAll(q, "@now_ms", postgresMillis)
 	var b strings.Builder
 	i := 0
 	for _, r := range q {
@@ -98,12 +117,12 @@ func (s *Scheduler) bind(q string) string {
 	return b.String()
 }
 
-func filter(names []string, now int64) (string, []any) {
+func filter(names []string) (string, []any) {
 	args := make([]any, 0, len(names)+1)
 	for _, name := range names {
 		args = append(args, name)
 	}
-	return "(" + strings.Repeat("?,", len(names)-1) + "?)", append(args, now)
+	return "(" + strings.Repeat("?,", len(names)-1) + "?)", args
 }
 
 var errLost = errors.New("ticklease: stale claim")
@@ -155,11 +174,15 @@ func (s *Scheduler) ensureSchedule(ctx context.Context, d definition) error {
 	if err := read(); !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	next := d.next(time.Now())
+	now, err := s.Now(ctx)
+	if err != nil {
+		return err
+	}
+	next := d.next(now)
 	if next.IsZero() {
 		return errors.New("no future occurrence")
 	}
-	_, err := s.db.ExecContext(ctx, s.bind("INSERT INTO tl_schedules (name,spec,zone_name,next_ms,active_run) VALUES (?,?,?,?,'')"), d.Name, d.Cron, d.TimeZone, next.UnixMilli())
+	_, err = s.db.ExecContext(ctx, s.bind("INSERT INTO tl_schedules (name,spec,zone_name,next_ms,active_run) VALUES (?,?,?,?,'')"), d.Name, d.Cron, d.TimeZone, next.UnixMilli())
 	if err != nil {
 		// A concurrent initializer may have won. Only accept an identical row.
 		if e := read(); !errors.Is(e, sql.ErrNoRows) {
@@ -170,24 +193,23 @@ func (s *Scheduler) ensureSchedule(ctx context.Context, d definition) error {
 }
 
 func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
-	now := time.Now()
-	in, args := filter(names, now.UnixMilli())
+	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,next_ms FROM tl_schedules
- WHERE active_run='' AND name IN `+in+` AND next_ms<=? ORDER BY next_ms,name LIMIT 64`), args...)
+	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,next_ms,@now_ms FROM tl_schedules
+ WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT 64`), args...)
 	if err != nil {
 		return err
 	}
 	type due struct {
-		name string
-		at   int64
+		name    string
+		at, now int64
 	}
 	var list []due
 	defer rows.Close()
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.name, &d.at); err != nil {
+		if err := rows.Scan(&d.name, &d.at, &d.now); err != nil {
 			return err
 		}
 		list = append(list, d)
@@ -200,7 +222,7 @@ func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
 			return ctx.Err()
 		}
 		d := s.jobs[entry.name]
-		if err := s.fire(ctx, d, entry.at, time.Now()); err != nil && !errors.Is(err, errLost) {
+		if err := s.fire(ctx, d, entry.at, time.UnixMilli(entry.now).UTC()); err != nil && !errors.Is(err, errLost) {
 			s.report(ctx, "fire "+entry.name, err)
 		}
 	}
@@ -216,12 +238,12 @@ func (s *Scheduler) fire(ctx context.Context, d definition, at int64, now time.T
 	id := s.runID("cron", d.Name, strconv.FormatInt(at, 10))
 	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET next_ms=?, active_run=?
- WHERE name=? AND spec=? AND zone_name=? AND next_ms=? AND active_run=''`),
+ WHERE name=? AND spec=? AND zone_name=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`),
 			next.UnixMilli(), id, d.Name, d.Cron, d.TimeZone, at))
 		if err != nil {
 			return err
 		}
-		return s.insert(ctx, tx, d, id, at, 1, "")
+		return s.insert(ctx, tx, d, id, time.UnixMilli(at), 1, "")
 	})
 }
 
@@ -229,10 +251,16 @@ type execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func (s *Scheduler) insert(ctx context.Context, db execer, d definition, id string, at int64, periodic int, payload string) error {
+func (s *Scheduler) insert(ctx context.Context, db execer, d definition, id string, at time.Time, periodic int, payload string) error {
+	// Both uses of a nil timestamp resolve to the same instant, on the same
+	// connection as the INSERT. In particular EnqueueTx never borrows a second one.
+	var ms any
+	if !at.IsZero() {
+		ms = at.UnixMilli()
+	}
 	_, err := db.ExecContext(ctx, s.bind(`INSERT INTO tl_runs
  (id,name,scheduled_ms,is_cron,payload,status,available_ms,attempt,max_attempts,retry_ms,timeout_ms,worker_id,last_error,finished_ms)
- VALUES (?,?,?,?,?,'pending',?,0,?,?,?,'','',0)`),
-		id, d.Name, at, periodic, payload, at, d.MaxAttempts, d.RetryDelay.Milliseconds(), d.Timeout.Milliseconds())
+ VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`),
+		id, d.Name, ms, periodic, payload, ms, d.MaxAttempts, d.RetryDelay.Milliseconds(), d.Timeout.Milliseconds())
 	return err
 }
