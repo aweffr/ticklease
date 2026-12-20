@@ -29,3 +29,7 @@ go vet ./... && go test -race -count=1 ./...
 ```
 
 Commit subjects use `type(scope): description`, for example `fix(worker): cancel a handler on lease loss`. Keep unrelated changes in separate commits.
+
+## Releases
+
+For an authorized stable release, add `releases/vX.Y.Z.md`, update the install command in the README and use the exact commit subject `chore(release): vX.Y.Z` on main. The [workflow](.github/workflows/test.yml) waits for both test jobs, creates the tag and GitHub Release at that commit, and verifies the published tag and release. Never move a published tag.

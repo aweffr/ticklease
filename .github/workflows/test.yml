@@ -1,4 +1,4 @@
-name: Go tests
+name: Test and release
 
 on:
   push:
@@ -74,3 +74,47 @@ jobs:
         run: |
           go vet ./...
           go test -race -count=1 ./...
+
+  release:
+    name: Publish GitHub Release
+    needs: test
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'chore(release): v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish the tested commit and verify the public release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          subject="$(git log -1 --format=%s)"
+          pattern='^chore\(release\): (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$'
+          if [[ ! "$subject" =~ $pattern ]]; then
+            echo "::error::Expected chore(release): vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          tag="${BASH_REMATCH[1]}"
+          notes="releases/$tag.md"
+          test -s "$notes"
+          repo="repos/$GH_REPO"
+          existing="$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")"
+          if [[ -n "$existing" && "$existing" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag already exists on another object"
+            exit 1
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "ticklease $tag" --notes-file "$notes"
+          fi
+          test "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          url="$(gh api "$repo/releases/tags/$tag" --jq 'select(.draft == false and .prerelease == false) | .html_url')"
+          test -n "$url"
+          echo "Published $url at $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"

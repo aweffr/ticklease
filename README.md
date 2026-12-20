@@ -1,6 +1,6 @@
 # ticklease
 
-[![Go tests](https://github.com/aweffr/ticklease/actions/workflows/test.yml/badge.svg)](https://github.com/aweffr/ticklease/actions/workflows/test.yml)
+[![Test and release](https://github.com/aweffr/ticklease/actions/workflows/test.yml/badge.svg)](https://github.com/aweffr/ticklease/actions/workflows/test.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/aweffr/ticklease.svg)](https://pkg.go.dev/github.com/aweffr/ticklease)
 
 **Go 1.25+ 的嵌入式定时任务库。** 业务进程共用一个 MySQL 或 PostgreSQL 数据库。每个实例都能生成、领取和恢复任务，无需独立调度服务、选主、Redis 或消息队列。
@@ -20,7 +20,7 @@
 ## 最小接入
 
 ```sh
-go get github.com/aweffr/ticklease@main
+go get github.com/aweffr/ticklease@v1.0.0
 ```
 
 把应用已有的 `*sql.DB` 传进来。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
