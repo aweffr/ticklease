@@ -85,7 +85,8 @@ jobs:
         working-directory: examples/web
         env:
           MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
-          POSTGRES_DSN: postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
+          POSTGRES_DSN: >-
+            postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
         run: |
           go vet ./...
           go test -race -count=1 ./...
