@@ -1,0 +1,128 @@
+# ticklease
+
+[![Go tests](https://github.com/aweffr/ticklease/actions/workflows/test.yml/badge.svg)](https://github.com/aweffr/ticklease/actions/workflows/test.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/aweffr/ticklease.svg)](https://pkg.go.dev/github.com/aweffr/ticklease)
+
+**Go 1.25+ 的嵌入式定时任务库。** 业务进程共用一个 MySQL 或 PostgreSQL 数据库。每个实例都能生成、领取和恢复任务，无需独立调度服务、选主、Redis 或消息队列。
+
+核心库仅直接依赖 [robfig/cron v3](https://github.com/robfig/cron)，数据库连接池和驱动由应用提供。[并发与故障设计](DESIGN.md) · [可运行的 HTTP 示例](examples/web) · [双库集成测试](integration)
+
+## 使用场景
+
+- 每天 08:00 生成报表。部署多个副本，同一计划时间共享一条运行记录。
+- 业务事务提交时写入异步任务。事务回滚时任务也随之回滚。
+- 临时故障后按固定间隔重试，记录每次领取的实例、起止时间和错误。进程崩溃同样消耗尝试次数。
+
+**一次运行可能调用处理函数多次。** 外部系统用 `Task.RunID` 去重。同一运行的每次领取都有递增的 `Task.Attempt`。如首次领取后进程在函数开始前退出，首次尝试也会记入上限。
+
+## 最小接入
+
+```sh
+go get github.com/aweffr/ticklease@main
+```
+
+把应用已有的 `*sql.DB` 传进来。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
+
+```go
+package jobs
+
+import (
+    "context"
+    "database/sql"
+    "log/slog"
+    "time"
+    _ "time/tzdata"
+
+    "github.com/aweffr/ticklease"
+)
+
+func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
+    s, err := ticklease.New(db, dialect, ticklease.Config{
+        PollInterval: 500 * time.Millisecond,
+        Lease:        30 * time.Second,
+        Concurrency:  4,
+    })
+    if err != nil {
+        return err
+    }
+    if err := s.Migrate(ctx); err != nil {
+        return err
+    }
+    if err := s.Register(ticklease.Job{
+        Name:        "daily.check",
+        Cron:        "0 8 * * *",
+        TimeZone:    "Asia/Shanghai",
+        MaxAttempts: 4,
+        RetryDelay:  30 * time.Second,
+        Timeout:     10 * time.Second,
+        Handler: func(ctx context.Context, t ticklease.Task) error {
+            slog.InfoContext(ctx, "checking database", "run", t.RunID, "attempt", t.Attempt)
+            return db.PingContext(ctx)
+        },
+    }); err != nil {
+        return err
+    }
+    return s.Run(ctx)
+}
+```
+
+- MySQL 使用 `ticklease.MySQL`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
+- PostgreSQL 使用 `ticklease.Postgres`，可选 `github.com/jackc/pgx/v5/stdlib`。
+- 所有调度读写都连接同一个可写主库。不同应用共用表时请给任务名加业务前缀。
+- `Run` 会阻塞。用进程生命周期控制它，取消上下文后停止新一轮调度并等待处理函数退出。HTTP 服务的启动、错误处理和关闭见 [examples/web/main.go](examples/web/main.go)。
+
+## 一次性任务和执行历史
+
+注册任务时省略 `Cron` 即可只接收一次性任务。有 Cron 的处理函数也可以单独调用。以下片段使用已注册的 `s`。
+
+```go
+id, err := s.Enqueue(ctx, "daily.check", "manual-20261220-01",
+    time.Now().Add(time.Minute), nil)
+if err != nil {
+    return err
+}
+run, err := s.GetRun(ctx, id)
+if err != nil {
+    return err
+}
+attempts, err := s.Attempts(ctx, id)
+if err != nil {
+    return err
+}
+slog.Info("run", "status", run.Status, "attempts", len(attempts))
+```
+
+- `Enqueue` 的零时间表示尽快执行。重复提交相同任务名和键会返回已有 ID。参数不同或显式时间不一致时返回 `ErrConflict`。参数最多 49,149 字节。
+- `EnqueueTx(ctx, tx, name, key, at, payload)` 在调用方事务内插入。任意错误都要回滚事务，包括重复键。由调用方提交。此方法不会在事务外查询已有任务。
+- `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。`Attempts` 按尝试次数正序返回。
+- `Permanent(err)` 表示无需再试。普通错误、超时和处理函数内的 panic 均受尝试上限约束。
+- 人工补跑用新的业务键创建一条新运行。保留原运行和每次失败记录。重放前先确认下游结果，尤其是执行结果未知的过期任务。
+
+## 默认行为
+
+| 配置 | 默认值 | 约定 |
+| --- | --- | --- |
+| `PollInterval` | 1 秒 | 同一间隔检查计划、过期租约、待执行任务 |
+| `Concurrency` | 4 | 每个进程的处理函数并发上限 |
+| `Lease` | 30 秒 | 最短 300 毫秒，约每三分之一租期续租一次 |
+| `WorkerID` | 自动生成 | 用于追踪，允许显式设置 |
+| `MaxAttempts` | 3 | 含首次领取，设为 1 可关闭重试 |
+| `RetryDelay` | 1 秒 | 每次失败或发现过期后等待的固定时间 |
+| `Timeout` | 5 分钟 | 单次尝试的上下文时限，处理函数须响应取消 |
+| `TimeZone` | UTC | 推荐明确指定 IANA 时区，例如 `Asia/Shanghai` |
+
+Cron 支持标准五段表达式和 `@every 10s` 等描述符。只允许整秒间隔。服务首次启动从下一个计划时间开始。全体停机后只补一期，采用最早遗漏的计划时间。同一周期任务在前一期结束前暂缓生成下一期。一次性任务各自独立。
+
+## 验证
+
+```sh
+go vet ./...
+go test -race ./...
+(cd examples/web && go test -race ./...)
+# 先将 MYSQL_DSN 和 POSTGRES_DSN 指向两个独立的临时测试库
+(cd integration && go test -race -count=1 -v ./...)
+```
+
+驱动与示例各有独立的 Go 模块。未设置连接串时，相应数据库的测试会跳过。集成测试会创建表和随机名称的任务，保留执行历史供排查。GitHub Actions 使用 MySQL 8.4 和 PostgreSQL 17，运行 Go 1.25.x 与稳定版测试。
+
+更详细的时间线、状态转换、重复执行、事务边界、时钟要求和运维限制见 [DESIGN.md](DESIGN.md)。
