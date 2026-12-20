@@ -82,7 +82,7 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	defer stop(nil)
 	done := make(chan struct{})
 	go func() { defer close(done); s.heartbeat(taskCtx, c, stop) }()
-	result := invoke(taskCtx, s.jobs[c.name].Handler, c.task)
+	result := invoke(taskCtx, s.jobs[c.name].handler, c.task)
 	// Don't turn an acknowledged success into a failure just because the
 	// process received a shutdown signal immediately after the effect.
 	if time.Until(deadline) <= 0 && result == nil {

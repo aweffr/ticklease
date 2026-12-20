@@ -28,7 +28,7 @@ func TestHandlerErrorBoundary(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", Permanent(errors.New("invalid"))), "failed"},
 	} {
 		got := invoke(t.Context(), func(context.Context, Task) error { return tc.err }, Task{})
-		o := decide(candidate{attempt: 1, maxAttempts: 2}, got, false, 100)
+		o := decide(candidate{attempt: 1, runPolicy: runPolicy{maxAttempts: 2}}, got, false, 100)
 		if o.run != tc.want || o.message == "" {
 			t.Fatalf("unexpected outcome: %+v", o)
 		}

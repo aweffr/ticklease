@@ -90,7 +90,7 @@ func TestBudget(t *testing.T) {
 	}
 	for max := 1; max <= 10; max++ {
 		for n := 1; n <= max; n++ {
-			r := candidate{attempt: n, maxAttempts: max, retryMS: 50}
+			r := candidate{attempt: n, runPolicy: runPolicy{maxAttempts: max, retryMS: 50}}
 			e := errors.New("temporary")
 			for _, expired := range []bool{true, false} {
 				o := decide(r, e, expired, 100)

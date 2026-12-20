@@ -11,9 +11,10 @@ import (
 )
 
 type candidate struct {
-	id, name                       string
-	attempt, maxAttempts, periodic int
-	at, retryMS, timeoutMS         int64
+	id, name          string
+	attempt, periodic int
+	at                int64
+	runPolicy
 }
 
 type claim struct {

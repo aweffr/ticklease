@@ -14,11 +14,8 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/aweffr/ticklease/internal/cron"
 )
 
 // Dialect selects the schema and bind parameter syntax.
@@ -67,10 +64,20 @@ type Task struct {
 	Payload     []byte
 }
 
+// Registration fixes the local handler and the policy for newly created
+// runs. A newer deployment may supersede only the calendar.
 type definition struct {
-	Job
-	plan cron.Schedule
-	zone *time.Location
+	name    string
+	handler func(context.Context, Task) error
+	runPolicy
+	calendar
+	version int64
+}
+
+// These values travel with the run, even when a different replica claims it.
+type runPolicy struct {
+	maxAttempts        int
+	retryMS, timeoutMS int64
 }
 
 // Scheduler owns no database connections beyond the supplied pool.
@@ -162,69 +169,19 @@ func (s *Scheduler) Register(j Job) error {
 		return fmt.Errorf("ticklease: Timeout for %q must be at least 1ms", j.Name)
 	case j.RetryDelay < time.Millisecond:
 		return fmt.Errorf("ticklease: RetryDelay for %q must be at least 1ms", j.Name)
-	}
-	if j.ScheduleVersion < 0 {
+	case j.ScheduleVersion < 0:
 		return errors.New("ticklease: ScheduleVersion cannot be negative")
 	}
-	if j.ScheduleVersion == 0 {
-		j.ScheduleVersion = 1
-	}
-	if j.TimeZone == "" {
-		j.TimeZone = "UTC"
-	}
-	if j.TimeZone == "Local" || len(j.TimeZone) > 128 {
-		return errors.New("ticklease: use an explicit IANA time zone")
-	}
-	d := definition{Job: j}
-	if j.Cron != "" {
-		// All replicas must use the explicit job time zone.
-		if clean(j.Cron) != j.Cron || strings.Contains(j.Cron, "TZ=") || len(j.Cron) > 240 || strings.TrimSpace(j.Cron) != j.Cron {
-			return errors.New("ticklease: invalid cron, specify TimeZone separately")
-		}
-		if v, ok := strings.CutPrefix(j.Cron, "@every "); ok {
-			interval, err := time.ParseDuration(v)
-			if err != nil || interval < time.Second || interval%time.Second != 0 {
-				return errors.New("ticklease: @every needs positive whole seconds")
-			}
-		}
-	}
-	if err := d.parseSchedule(); err != nil {
+	cal, err := compileCalendar(j.Name, rule{spec: j.Cron, zone: j.TimeZone})
+	if err != nil {
 		return err
 	}
-	s.jobs[j.Name] = d
-	return nil
-}
-
-func (d *definition) parseSchedule() error {
-	loc, err := time.LoadLocation(d.TimeZone)
-	if err != nil {
-		return fmt.Errorf("ticklease: time zone: %w", err)
-	}
-	d.zone = loc
-	if d.Cron != "" {
-		d.plan, err = cron.ParseStandard(d.Cron)
-		if err != nil {
-			return fmt.Errorf("ticklease: cron for %q: %w", d.Name, err)
-		}
-		// Validate calendar feasibility offline. Startup chooses the real
-		// first occurrence, from the database clock and the job's time zone.
-		if d.plan.Next(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
-			return fmt.Errorf("ticklease: cron for %q has no next occurrence", d.Name)
-		}
+	s.jobs[j.Name] = definition{
+		name: j.Name, handler: j.Handler,
+		runPolicy: runPolicy{maxAttempts: j.MaxAttempts, retryMS: j.RetryDelay.Milliseconds(), timeoutMS: j.Timeout.Milliseconds()},
+		calendar:  cal, version: max(1, j.ScheduleVersion),
 	}
 	return nil
-}
-
-func (d definition) next(after time.Time) time.Time { return d.plan.Next(after.In(d.zone)).UTC() }
-
-// advance skips missed intervals without shifting the original @every phase.
-func (d definition) advance(at int64, now time.Time) time.Time {
-	if interval, ok := d.plan.(cron.ConstantDelaySchedule); ok {
-		step := interval.Delay.Milliseconds()
-		current := now.UnixMilli()
-		return time.UnixMilli(current + step - (current-at)%step).UTC()
-	}
-	return d.next(now)
 }
 
 // Keep existing IDs for the default tables. Distinct namespaces must not
