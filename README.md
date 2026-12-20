@@ -20,7 +20,7 @@
 ## 最小接入
 
 ```sh
-go get github.com/aweffr/ticklease@v1.0.0
+go get github.com/aweffr/ticklease@v1.1.0
 ```
 
 把应用已有的 `*sql.DB` 传进来。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
@@ -70,8 +70,18 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 
 - MySQL 使用 `ticklease.MySQL`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
 - PostgreSQL 使用 `ticklease.Postgres`，可选 `github.com/jackc/pgx/v5/stdlib`。
-- 所有调度读写都连接同一个可写主库。不同应用共用表时请给任务名加业务前缀。
+- 所有调度读写都连接同一个可写主库。需要独立的任务空间时可设置 `TablePrefix`。
 - 每个调度器只调用一次 `Run`。它在启动时检查三张表的必需字段，缺失时直接返回错误，成功后阻塞轮询。用进程生命周期控制它，取消上下文后停止新一轮调度并等待处理函数退出。HTTP 服务的启动、错误处理和关闭见 [examples/web/main.go](examples/web/main.go)。
+
+## 数据库时钟和表前缀
+
+**调度以写库的时间为准。** 周期计划、到期判断、领取、续租、过期回收、重试及执行记录都使用数据库时间。应用进程通过单调时钟控制轮询间隔和超时。读取数据库时间失败时不会回退到本机日期。
+
+- 立即入队用 `time.Time{}`。`EnqueueTx` 在调用方事务的插入语句中取时，长事务也能得到入队时刻。
+- 显式传入的 `at` 是绝对时间。要从现在起延迟 30 分钟，可先调用 `now, err := s.Now(ctx)`，检查错误后传入 `now.Add(30 * time.Minute)`。在开始业务事务前读取，重试同一请求时复用原定时刻。参见[订单到期示例](example_test.go)。
+- 共享任务的实例须使用相同前缀。`ticklease.Config{TablePrefix: "orders"}` 会创建 `orders_tl_schedules`、`orders_tl_runs`、`orders_tl_attempts`，索引也带前缀。空值继续使用 `tl_*`。
+- 非空前缀需匹配 `^[a-z][a-z0-9_]{0,45}$`。使用 1 至 46 个字符，以小写英文字母开头，后续允许小写字母、数字和下划线。库自动添加分隔符。非法值在 `New` 时返回错误。
+- 从 v1.0.0 升级时，留空即可沿用原表、历史和运行 ID。设置新前缀会使用独立的表和运行 ID，需执行 `Migrate`，原数据不会自动搬迁。所有旧实例退出后，集群才会统一按数据库时钟调度。
 
 ## 一次性任务和执行历史
 
@@ -107,6 +117,7 @@ slog.Info("run", "status", run.Status, "attempts", len(attempts))
 | `PollInterval` | 1 秒 | 同一间隔检查计划、过期租约、待执行任务 |
 | `Concurrency` | 4 | 每个进程的处理函数并发上限 |
 | `Lease` | 30 秒 | 最短 300 毫秒，约每三分之一租期续租一次 |
+| `TablePrefix` | 空字符串 | 默认 `tl_*`，例如 `orders` 对应 `orders_tl_*` |
 | `WorkerID` | 自动生成 | 用于追踪，允许显式设置 |
 | `MaxAttempts` | 3 | 含首次领取，设为 1 可关闭重试 |
 | `RetryDelay` | 1 秒 | 每次失败或发现过期后等待的固定时间 |
@@ -129,6 +140,6 @@ go test -race ./...
 
 驱动与示例各有独立的 Go 模块。未设置连接串时，相应数据库的测试会跳过。集成测试会创建表和随机名称的任务，保留执行历史供排查。
 
-**数据库兼容性。** v1.0.0 在 [17 个具体服务端版本](integration/README.md) 上通过集成测试，覆盖 MySQL 8.0.11 至 8.4 和 PostgreSQL 15.0 至 19 的各条版本线。GitHub Actions 在 Go 1.25.x 和当前稳定版上分别测试这 10 条版本线。测试会查询实际服务端版本，并在版本不符时失败。
+**数据库兼容性。** [集成测试](integration/README.md) 覆盖 MySQL 8.0 至 8.4 和 PostgreSQL 15 至 19。GitHub Actions 在 Go 1.25.x 和当前稳定版上分别测试这 10 条版本线。测试会查询实际服务端版本，并在版本不符时失败。
 
 更详细的时间线、状态转换、重复执行、事务边界、时钟要求和运维限制见 [DESIGN.md](DESIGN.md)。

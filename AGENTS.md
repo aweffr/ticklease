@@ -13,6 +13,8 @@ Start with [README.md](README.md) for integration and [DESIGN.md](DESIGN.md) for
 
 - Only a committed conditional update can authorize work. Never hold a database transaction while calling a handler.
 - A claim increments the attempt and creates its history row atomically. Crashes consume the same budget as other attempts. A stale attempt must never change its successor, including under an identical worker ID.
+- Use the database statement clock for persisted timestamps and eligibility. Use the local monotonic clock for elapsed time only. Never fall back to the host wall clock.
+- Apply table prefixes through `bind` to all internal SQL, including migrations, indexes and schema checks. Keep unprefixed run IDs compatible with v1.0.0.
 - Preserve stable run IDs, millisecond timestamps and both SQL dialects. External effects must tolerate duplicate calls.
 - Changes to scheduling or persistence need regression tests. Update the public examples and design when behavior changes.
 

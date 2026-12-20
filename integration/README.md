@@ -2,6 +2,13 @@
 
 [GitHub Actions 运行记录](https://github.com/aweffr/ticklease/actions/workflows/test.yml) · [测试代码](scheduler_test.go) · [边界用例](edges_test.go)
 
+## v1.1.0 的验证范围
+
+每个数据库版本运行 16 项集成测试。除原有 14 项外，新增两项。
+
+- [数据库时钟](clock_test.go) 在非 UTC 会话、单连接池和已开启一段时间的事务中入队。用独立连接读取数据库时间，校验入队、领取和结束时间。
+- [表前缀隔离](prefix_test.go) 在同一库创建两套最长前缀的表。相同任务名、业务键和计划时刻各自执行、重试、释放计划并保留历史。测试完成后删除本次创建的随机前缀表。
+
 ## v1.0.0 实测
 
 在 Linux amd64 上使用 Go 1.25.0 和 `-race -count=1`，连接各版本的真实数据库，执行 `SELECT VERSION()` 确认版本。使用 [v1.0.0 的库代码](https://github.com/aweffr/ticklease/tree/v1.0.0)，驱动版本见 [go.mod](go.mod)。
@@ -32,7 +39,7 @@
 
 ## 本地复验
 
-请使用独立的临时数据库，提供创建表、索引和临时表的权限。连接串由环境变量注入。示例要求 MySQL 8.0 和 PostgreSQL 15，改成对应的版本线即可复测其他版本。
+请使用独立的临时数据库，提供创建表、索引和临时表以及删除测试自建表的权限。连接串由环境变量注入。示例要求 MySQL 8.0 和 PostgreSQL 15，改成对应的版本线即可复测其他版本。
 
 ```sh
 cd integration
