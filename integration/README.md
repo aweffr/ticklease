@@ -1,0 +1,37 @@
+# 数据库兼容性验证
+
+[GitHub Actions 运行记录](https://github.com/aweffr/ticklease/actions/workflows/test.yml) · [测试代码](scheduler_test.go) · [边界用例](edges_test.go)
+
+## v1.0.0 实测
+
+在 Linux amd64 上使用 Go 1.25.0 和 `-race -count=1`，连接各版本的真实数据库，执行 `SELECT VERSION()` 确认版本。使用 [v1.0.0 的库代码](https://github.com/aweffr/ticklease/tree/v1.0.0)，驱动版本见 [go.mod](go.mod)。
+
+| 数据库 | 实测服务端 | 通过用例 |
+| --- | --- | --- |
+| MySQL InnoDB | 8.0.45、8.1.0、8.2.0、8.3.0、8.4.13 | 每版 14/14 |
+| PostgreSQL | 15.20、16.16、17.12、18.7、19.0 | 每版 14/14 |
+
+这次共验证 140 个版本与用例组合。表中列的是实际执行过的补丁版本。持续测试跟随各版本线的官方镜像更新，每次的实际服务端版本见对应工作流的摘要和集成测试日志。
+
+## 测试内容
+
+- 并发与接管共 4 项。多副本争抢同一任务，首条候选被锁住，旧实例续租失败，同名旧实例停机后迟到回写。
+- 崩溃与停机共 4 项。单独进程领取后直接退出，最后一次领取后退出，停机后重启，停机期间已完成的业务返回成功。
+- 调度与失败策略共 4 项。多副本周期任务，停机漏跑合并与禁止重叠，普通失败、永久失败和 panic 的重试上限，单次超时。
+- 事务与启动共 2 项。事务回滚和提交可见性，缺字段时启动失败。每个数据库还会连续执行两次 `Migrate`。
+
+## 本地复验
+
+请使用独立的临时数据库，提供创建表、索引和临时表的权限。连接串由环境变量注入。示例要求 MySQL 8.0 和 PostgreSQL 15，改成对应的版本线即可复测其他版本。
+
+```sh
+cd integration
+TICKLEASE_EXPECT_MYSQL=8.0 TICKLEASE_EXPECT_POSTGRES=15 \
+  go test -mod=readonly -race -count=1 -v ./...
+```
+
+- `MYSQL_DSN` 采用 `user:password@tcp(127.0.0.1:3306)/database` 格式。
+- `POSTGRES_DSN` 采用 `postgres://user:password@127.0.0.1:5432/database` 格式。
+- 本地可只提供其中一个连接串。指定 `TICKLEASE_EXPECT_MYSQL` 或 `TICKLEASE_EXPECT_POSTGRES` 后，对应库连接串缺失或服务端版本不符都会使测试失败。
+
+[持续测试](../.github/workflows/test.yml) 使用 Go 1.25.x 与当前稳定版。每个 Go 版本有 5 个并行作业，每个作业启动两个独立数据库，分别运行完整测试。发布步骤等待全部作业通过。

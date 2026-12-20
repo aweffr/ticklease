@@ -41,13 +41,23 @@ type fixture struct {
 func TestDatabases(t *testing.T) {
 	for _, b := range databases {
 		t.Run(b.driver, func(t *testing.T) {
+			want := os.Getenv("TICKLEASE_EXPECT_" + strings.ToUpper(string(b.dialect)))
 			if os.Getenv(b.env) == "" {
+				if want != "" {
+					t.Fatalf("expected %s %s but %s is empty", b.dialect, want, b.env)
+				}
 				t.Skipf("set %s to run integration tests", b.env)
 			}
 			t.Parallel()
 			db, err := sql.Open(b.driver, os.Getenv(b.env))
 			check(t, err)
 			t.Cleanup(func() { db.Close() })
+			var version string
+			check(t, db.QueryRowContext(t.Context(), "SELECT VERSION()").Scan(&version))
+			if want != "" && !strings.HasPrefix(strings.TrimPrefix(version, "PostgreSQL "), want+".") {
+				t.Fatalf("expected %s %s, got %s", b.dialect, want, version)
+			}
+			t.Logf("verified server %s %s", b.dialect, version)
 			s, err := tl.New(db, b.dialect, tl.Config{})
 			check(t, err)
 			check(t, s.Migrate(t.Context()))

@@ -3,7 +3,7 @@
 [![Test and release](https://github.com/aweffr/ticklease/actions/workflows/test.yml/badge.svg)](https://github.com/aweffr/ticklease/actions/workflows/test.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/aweffr/ticklease.svg)](https://pkg.go.dev/github.com/aweffr/ticklease)
 
-**Go 1.25+ 的嵌入式定时任务库。** 业务进程共用一个 MySQL 或 PostgreSQL 数据库。每个实例都能生成、领取和恢复任务，无需独立调度服务、选主、Redis 或消息队列。
+**Go 1.25+ 的嵌入式定时任务库。** 业务进程共用一个 MySQL 8.0–8.4 或 PostgreSQL 15–19 数据库。每个实例都能生成、领取和恢复任务，无需独立调度服务、选主、Redis 或消息队列。
 
 **核心库没有外部 Go 模块依赖。** [内置解析器](internal/cron) 源自 robfig/cron v3.0.1，保留上游 MIT 许可。数据库连接池和驱动由应用提供。
 
@@ -127,6 +127,8 @@ go test -race ./...
 (cd integration && go test -race -count=1 -v ./...)
 ```
 
-驱动与示例各有独立的 Go 模块。未设置连接串时，相应数据库的测试会跳过。集成测试会创建表和随机名称的任务，保留执行历史供排查。GitHub Actions 使用 MySQL 8.4 和 PostgreSQL 17，运行 Go 1.25.x 与稳定版测试。
+驱动与示例各有独立的 Go 模块。未设置连接串时，相应数据库的测试会跳过。集成测试会创建表和随机名称的任务，保留执行历史供排查。
+
+**数据库兼容性。** 在 Go 1.25.0 下，MySQL 8.0.45、8.1.0、8.2.0、8.3.0、8.4.13 和 PostgreSQL 15.20、16.16、17.12、18.7、19.0 各通过 14 项集成测试。GitHub Actions 在 Go 1.25.x 和当前稳定版上分别测试这 10 条版本线。测试会查询实际服务端版本，并在版本不符时失败。[复验步骤和覆盖范围](integration/README.md)
 
 更详细的时间线、状态转换、重复执行、事务边界、时钟要求和运维限制见 [DESIGN.md](DESIGN.md)。

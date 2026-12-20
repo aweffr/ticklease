@@ -9,15 +9,23 @@ permissions:
 
 jobs:
   test:
+    name: Go ${{ matrix.go }} / MySQL ${{ matrix.db.mysql }} / PostgreSQL ${{ matrix.db.postgres }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         go: ['1.25.x', 'stable']
+        # Each backend has its own test suite. Pair services to share runner setup.
+        db:
+          - {mysql: '8.0', postgres: '15'}
+          - {mysql: '8.1', postgres: '16'}
+          - {mysql: '8.2', postgres: '17'}
+          - {mysql: '8.3', postgres: '18'}
+          - {mysql: '8.4', postgres: '19'}
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql:${{ matrix.db.mysql }}
         env:
           MYSQL_DATABASE: ticklease
           MYSQL_USER: ticklease
@@ -28,7 +36,7 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uticklease -ptest"
           --health-interval=5s --health-timeout=5s --health-retries=30
       postgres:
-        image: postgres:17
+        image: postgres:${{ matrix.db.postgres }}
         env:
           POSTGRES_DB: ticklease
           POSTGRES_USER: ticklease
@@ -64,11 +72,15 @@ jobs:
       - name: MySQL and PostgreSQL integration tests
         working-directory: integration
         env:
+          TICKLEASE_EXPECT_MYSQL: ${{ matrix.db.mysql }}
+          TICKLEASE_EXPECT_POSTGRES: ${{ matrix.db.postgres }}
           MYSQL_DSN: ticklease:test@tcp(127.0.0.1:3306)/ticklease
           POSTGRES_DSN: postgres://ticklease:test@127.0.0.1:5432/ticklease?sslmode=disable
         run: |
           go vet ./...
-          go test -race -count=1 -v ./...
+          set -o pipefail
+          go test -race -count=1 -v ./... | tee "$RUNNER_TEMP/integration.log"
+          grep 'verified server' "$RUNNER_TEMP/integration.log" >> "$GITHUB_STEP_SUMMARY"
       - name: Web example
         working-directory: examples/web
         run: |

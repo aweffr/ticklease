@@ -18,7 +18,7 @@ Start with [README.md](README.md) for integration and [DESIGN.md](DESIGN.md) for
 
 ## Verification
 
-Run these commands at the repository root. Set `MYSQL_DSN` and `POSTGRES_DSN` to disposable databases for integration tests. A missing variable skips that backend. Never commit a connection string containing real credentials.
+Run these commands at the repository root. Set `MYSQL_DSN` and `POSTGRES_DSN` to disposable databases for integration tests. A missing variable skips that backend locally. In CI, the [compatibility matrix](integration/README.md) requires both databases and checks the server versions. Never commit a connection string containing real credentials.
 
 ```sh
 gofmt -l .
@@ -32,4 +32,4 @@ Commit subjects use `type(scope): description`, for example `fix(worker): cancel
 
 ## Releases
 
-For an authorized stable release, add `releases/vX.Y.Z.md`, update the install command in the README and use the exact commit subject `chore(release): vX.Y.Z` on main. The [workflow](.github/workflows/test.yml) waits for both test jobs, creates the tag and GitHub Release at that commit, and verifies the published tag and release. Never move a published tag.
+For an authorized stable release, add `releases/vX.Y.Z.md`, update the install command in the README and use the exact commit subject `chore(release): vX.Y.Z` on main. The [workflow](.github/workflows/test.yml) waits for every job in the Go and database matrix, creates the tag and GitHub Release at that commit, and verifies the published tag and release. Never move a published tag.
