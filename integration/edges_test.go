@@ -89,6 +89,14 @@ func transactional(t *testing.T, f fixture) {
 	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("rollback left a run", err)
 	}
+	// Empty history serializes as an array, just like nonempty history.
+	runs, err := s.Runs(ctx, f.name, 1)
+	check(t, err)
+	attempts, err := s.Attempts(ctx, id)
+	check(t, err)
+	if runs == nil || attempts == nil || len(runs) != 0 || len(attempts) != 0 {
+		t.Fatalf("expected empty history, got runs=%#v attempts=%#v", runs, attempts)
+	}
 	start(t, s)
 	tx2, err := f.db.BeginTx(ctx, nil)
 	check(t, err)

@@ -36,7 +36,7 @@ type Attempt struct {
 const runQuery = `SELECT id,name,status,last_error,worker_id,attempt,max_attempts,
  scheduled_ms,available_ms,finished_ms FROM tl_runs`
 
-func scanRun(row interface{ Scan(...any) error }) (Run, error) {
+func scanRun(row scanner) (Run, error) {
 	var r Run
 	var scheduled, available, finished int64
 	err := row.Scan(&r.ID, &r.Name, &r.Status, &r.LastError, &r.WorkerID, &r.Attempt, &r.MaxAttempts, &scheduled, &available, &finished)
@@ -62,42 +62,24 @@ func (s *Scheduler) Runs(ctx context.Context, name string, limit int) ([]Run, er
 	if limit < 1 || limit > 1000 {
 		return nil, errors.New("ticklease: limit must be 1..1000")
 	}
-	rows, err := s.db.query(ctx, runQuery+" WHERE name=? ORDER BY scheduled_ms DESC,id DESC LIMIT ?", name, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	runs := []Run{}
-	for rows.Next() {
-		r, err := scanRun(rows)
-		if err != nil {
-			return nil, err
-		}
-		runs = append(runs, r)
-	}
-	return runs, rows.Err()
+	return queryAll(ctx, s.db, scanRun, runQuery+" WHERE name=? ORDER BY scheduled_ms DESC,id DESC LIMIT ?", name, limit)
 }
 
 // Attempts returns the full history of a run in increasing attempt order.
 func (s *Scheduler) Attempts(ctx context.Context, id string) ([]Attempt, error) {
-	rows, err := s.db.query(ctx, `SELECT num,worker_id,status,error_text,started_ms,finished_ms
+	return queryAll(ctx, s.db, scanAttempt, `SELECT num,worker_id,status,error_text,started_ms,finished_ms
  FROM tl_attempts WHERE run_id=? ORDER BY num`, id)
-	if err != nil {
-		return nil, err
+}
+
+func scanAttempt(row scanner) (Attempt, error) {
+	var a Attempt
+	var start, end int64
+	if err := row.Scan(&a.Number, &a.WorkerID, &a.Status, &a.Error, &start, &end); err != nil {
+		return Attempt{}, err
 	}
-	defer rows.Close()
-	result := []Attempt{}
-	for rows.Next() {
-		var a Attempt
-		var start, end int64
-		if err := rows.Scan(&a.Number, &a.WorkerID, &a.Status, &a.Error, &start, &end); err != nil {
-			return nil, err
-		}
-		a.StartedAt = time.UnixMilli(start).UTC()
-		if end != 0 {
-			a.FinishedAt = time.UnixMilli(end).UTC()
-		}
-		result = append(result, a)
+	a.StartedAt = time.UnixMilli(start).UTC()
+	if end != 0 {
+		a.FinishedAt = time.UnixMilli(end).UTC()
 	}
-	return result, rows.Err()
+	return a, nil
 }

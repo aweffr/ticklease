@@ -42,6 +42,27 @@ func (db store) query(ctx context.Context, query string, args ...any) (*sql.Rows
 	return db.pool.QueryContext(ctx, db.bind(query), args...)
 }
 
+type scanner interface{ Scan(...any) error }
+
+// Finish reading and release the connection before a caller can try to
+// claim a candidate. This also works with a single-connection pool.
+func queryAll[T any](ctx context.Context, db store, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := db.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []T{}
+	for rows.Next() {
+		value, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, value)
+	}
+	return result, rows.Err()
+}
+
 func (q session) row(ctx context.Context, query string, args ...any) *sql.Row {
 	return q.conn.QueryRowContext(ctx, q.bind(query), args...)
 }
@@ -109,7 +130,7 @@ func (s session) keepExisting(key string) string {
 }
 
 func filter(names []string) (string, []any) {
-	args := make([]any, 0, len(names)+1)
+	args := make([]any, 0, len(names)+2)
 	for _, name := range names {
 		args = append(args, name)
 	}

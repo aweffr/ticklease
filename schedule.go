@@ -143,37 +143,14 @@ func (s *Scheduler) dueSchedules(ctx context.Context, names []string) ([]dueSche
 	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	rows, err := s.db.query(read, `SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
+	return queryAll(read, s.db, scanDueSchedule, `SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
  WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT ?`, append(args, batchSize)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var list []dueSchedule
-	for rows.Next() {
-		var d dueSchedule
-		if err := rows.Scan(&d.name, &d.spec, &d.zone, &d.version, &d.at, &d.now); err != nil {
-			return nil, err
-		}
-		list = append(list, d)
-	}
-	return list, rows.Err()
 }
 
-func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
-	list, err := s.dueSchedules(ctx, names)
-	if err != nil {
-		return err
-	}
-	for _, due := range list {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := s.fire(ctx, due); err != nil && !errors.Is(err, errLost) {
-			s.report(ctx, "fire "+due.name, err)
-		}
-	}
-	return nil
+func scanDueSchedule(row scanner) (dueSchedule, error) {
+	var d dueSchedule
+	err := row.Scan(&d.name, &d.spec, &d.zone, &d.version, &d.at, &d.now)
+	return d, err
 }
 
 func (s *Scheduler) fire(ctx context.Context, due dueSchedule) error {

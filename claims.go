@@ -23,78 +23,19 @@ type claim struct {
 	until   time.Time // local monotonic safety deadline, never stored or compared to database timestamps
 }
 
-const batchSize = 64
-
 // Candidate reads don't hold locks. Only the conditional UPDATE can win.
 func (s *Scheduler) dueRuns(ctx context.Context, names []string, state string) ([]candidate, error) {
 	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	rows, err := s.db.query(read, `SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
+	return queryAll(read, s.db, scanCandidate, `SELECT id,name,attempt,max_attempts,is_cron,scheduled_ms,retry_ms,timeout_ms
  FROM tl_runs WHERE name IN `+in+` AND available_ms<=@now_ms AND status=? ORDER BY available_ms,id LIMIT ?`, append(args, state, batchSize)...)
-	if err != nil {
-		return nil, err
-	}
-	return candidates(rows)
 }
 
-// Expired leases must be recovered even when all local slots are occupied.
-func (s *Scheduler) recoverExpired(ctx context.Context, names []string) error {
-	list, err := s.dueRuns(ctx, names, StatusRunning)
-	if err != nil {
-		return err
-	}
-	expired := attemptResult{status: StatusExpired, message: "lease expired before completion"}
-	for _, r := range list {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := s.resolve(ctx, r, expired); err != nil && !errors.Is(err, errLost) {
-			s.report(ctx, "recover "+r.id, err)
-		}
-	}
-	return nil
-}
-
-// Return whether a slot release or another page may uncover more work.
-func (s *Scheduler) dispatch(ctx context.Context, names []string, free int, launch func(claim)) bool {
-	list, err := s.dueRuns(ctx, names, StatusPending)
-	if err != nil {
-		s.report(ctx, "dispatch", err)
-		return false
-	}
-	claimed := 0
-	for _, r := range list {
-		if ctx.Err() != nil {
-			return false
-		}
-		if claimed == free {
-			return true
-		}
-		c, err := s.acquire(ctx, r)
-		if err != nil {
-			if !errors.Is(err, errLost) {
-				s.report(ctx, "claim "+r.id, err)
-			}
-			continue
-		}
-		launch(c)
-		claimed++
-	}
-	return claimed > 0 && len(list) == batchSize
-}
-
-func candidates(rows *sql.Rows) ([]candidate, error) {
-	defer rows.Close()
-	var out []candidate
-	for rows.Next() {
-		var r candidate
-		if err := rows.Scan(&r.id, &r.name, &r.attempt, &r.maxAttempts, &r.source, &r.at, &r.retryMS, &r.timeoutMS); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+func scanCandidate(row scanner) (candidate, error) {
+	var r candidate
+	err := row.Scan(&r.id, &r.name, &r.attempt, &r.maxAttempts, &r.source, &r.at, &r.retryMS, &r.timeoutMS)
+	return r, err
 }
 
 func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
