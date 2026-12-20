@@ -10,7 +10,7 @@ The root package is a library.
   `schema.go` defines tables, indexes and startup checks. `store.go` binds SQL and scopes transactions.
 - `schedule.go` owns calendar calculation, schedule publication and the cron cursor.
 - `claims.go` handles claim, renewal and recovery transactions.
-  `worker.go` runs handlers with cancellation. `history.go` handles one-shot enqueue and history.
+  `worker.go` runs handlers with cancellation. `queue.go` creates runs. `history.go` reads their history.
 - `internal/cron` contains an adapted upstream parser. Keep its license, attribution, test cases and change notes together.
 - Keep the root module compatible with Go 1.25.0 and free of external modules. Database drivers live in separate modules.
 

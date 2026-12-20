@@ -191,15 +191,15 @@ func (s *Scheduler) fire(ctx context.Context, due dueSchedule) error {
 	if next.IsZero() || next.UnixMilli() <= due.at {
 		return errors.New("no later occurrence")
 	}
-	id := s.runID("cron", due.name, strconv.FormatInt(due.at, 10))
+	r := s.newRun(d, cronOccurrence, strconv.FormatInt(due.at, 10), time.UnixMilli(due.at))
 	return s.candidateTx(ctx, func(ctx context.Context, tx transaction) error {
 		err := tx.updateOne(ctx, `UPDATE tl_schedules SET next_ms=?, active_run=?
  WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`,
-			next.UnixMilli(), id, due.name, due.version, due.at)
+			next.UnixMilli(), r.id, due.name, due.version, due.at)
 		if err != nil {
 			return err
 		}
-		_, err = tx.insert(ctx, d, id, time.UnixMilli(due.at), 1, "")
+		_, err = tx.insert(ctx, r)
 		return err
 	})
 }

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/aweffr/ticklease"
 	"github.com/gin-gonic/gin"
@@ -23,7 +25,7 @@ func routes(router string, s *ticklease.Scheduler) (http.Handler, error) {
 			http.Error(w, "missing Idempotency-Key", http.StatusBadRequest)
 			return
 		}
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 49149))
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, ticklease.MaxPayloadBytes))
 		if err != nil {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
@@ -49,9 +51,7 @@ func routes(router string, s *ticklease.Scheduler) (http.Handler, error) {
 		case err != nil:
 			http.Error(w, "history unavailable", http.StatusServiceUnavailable)
 		default:
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			_ = json.NewEncoder(w).Encode(summary(run))
+			writeHistory(w, summary(run))
 		}
 	}
 	switch router {
@@ -70,4 +70,41 @@ func routes(router string, s *ticklease.Scheduler) (http.Handler, error) {
 	default:
 		return nil, fmt.Errorf("unknown router %q, use chi or gin", router)
 	}
+}
+
+// Expose only the fields needed here. Production handlers may put private
+// information in payloads or error messages.
+type entry struct {
+	ID          string    `json:"id"`
+	ScheduledAt time.Time `json:"scheduled_at"`
+	Status      string    `json:"status"`
+	Attempt     int       `json:"attempt"`
+	MaxAttempts int       `json:"max_attempts"`
+}
+
+func summary(run ticklease.Run) entry {
+	return entry{run.ID, run.ScheduledAt, run.Status, run.Attempt, run.MaxAttempts}
+}
+
+func history(list func(context.Context, string, int) ([]ticklease.Run, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		runs, err := list(ctx, jobName, 20)
+		if err != nil {
+			http.Error(w, "history unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		out := make([]entry, 0, len(runs))
+		for _, run := range runs {
+			out = append(out, summary(run))
+		}
+		writeHistory(w, out)
+	}
+}
+
+func writeHistory(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(data)
 }

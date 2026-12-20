@@ -50,7 +50,7 @@ func TestValidation(t *testing.T) {
 	if err := s.Register(j); err == nil {
 		t.Error("duplicate registration")
 	}
-	if _, err := s.Enqueue(t.Context(), Request{Job: "foo", Key: "big", Payload: make([]byte, 49150)}); err == nil {
+	if _, err := s.Enqueue(t.Context(), Request{Job: "foo", Key: "big", Payload: make([]byte, MaxPayloadBytes+1)}); err == nil {
 		t.Error("oversized payload")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -130,7 +130,7 @@ func TestPortableSQLAndErrors(t *testing.T) {
 		t.Fatal("invalid error text")
 	}
 	s, _ := New(new(sql.DB), MySQL, Config{})
-	if s.runID("once", "a", "42") == s.runID("cron", "a", "42") {
+	if s.runID(oneShot, "a", "42") == s.runID(cronOccurrence, "a", "42") {
 		t.Fatal("key spaces overlap")
 	}
 }
@@ -156,7 +156,7 @@ func TestTablePrefix(t *testing.T) {
 				t.Fatal(got)
 			}
 			const original = "efe70e677cf1cb89a70d19280eac12d0c3698490f959a3b0978740c6dded732a"
-			if (s.runID("once", "a", "42") == original) != (prefix == "") {
+			if (s.runID(oneShot, "a", "42") == original) != (prefix == "") {
 				t.Fatal("unexpected run ID namespace", prefix)
 			}
 		}
@@ -166,7 +166,7 @@ func TestTablePrefix(t *testing.T) {
 func TestRunIDNamespaceWithBinaryKey(t *testing.T) {
 	base, _ := New(new(sql.DB), MySQL, Config{})
 	tenant, _ := New(new(sql.DB), MySQL, Config{TablePrefix: "once"})
-	if base.runID("once", "once", "x\x00y") == tenant.runID("once", "x", "y") {
+	if base.runID(oneShot, "once", "x\x00y") == tenant.runID(oneShot, "x", "y") {
 		t.Fatal("a binary key impersonated another namespace")
 	}
 }

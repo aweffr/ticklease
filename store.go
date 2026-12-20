@@ -157,20 +157,3 @@ func (db store) transact(ctx context.Context, fn func(context.Context, transacti
 	}
 	return tx.Commit()
 }
-
-func (s session) insert(ctx context.Context, d definition, id string, at time.Time, periodic int, payload string) (sql.Result, error) {
-	// Both uses of a nil timestamp resolve to the same instant, on the same
-	// connection as the INSERT. In particular EnqueueTx never borrows a second one.
-	var ms any
-	if !at.IsZero() {
-		ms = at.UnixMilli()
-	}
-	query := `INSERT INTO tl_runs
- (id,name,scheduled_ms,is_cron,payload,status,available_ms,attempt,max_attempts,retry_ms,timeout_ms,worker_id,last_error,finished_ms)
- VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`
-	if periodic == 0 {
-		query += s.keepExisting("id")
-	}
-	return s.exec(ctx, query,
-		id, d.name, ms, periodic, payload, ms, d.maxAttempts, d.retryMS, d.timeoutMS)
-}

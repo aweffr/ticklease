@@ -6,9 +6,7 @@ package ticklease
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -184,16 +182,6 @@ func (s *Scheduler) Register(j Job) error {
 		calendar:  cal, version: max(1, j.ScheduleVersion),
 	}
 	return nil
-}
-
-// Keep existing IDs for the default tables. Distinct namespaces must not
-// collide when their handlers use RunID to deduplicate at a shared service.
-func (s *Scheduler) runID(kind, name, key string) string {
-	if s.db.prefix != "" {
-		kind = "ns\x00" + s.db.prefix + "\x00" + kind
-	}
-	sum := sha256.Sum256([]byte(kind + "\x00" + name + "\x00" + key))
-	return hex.EncodeToString(sum[:])
 }
 
 // Permanent marks an error as terminal even if more attempts are available.

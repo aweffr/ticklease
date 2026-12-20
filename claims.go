@@ -11,9 +11,10 @@ import (
 )
 
 type candidate struct {
-	id, name          string
-	attempt, periodic int
-	at                int64
+	id, name string
+	attempt  int
+	source   runSource
+	at       int64
 	runPolicy
 }
 
@@ -88,7 +89,7 @@ func candidates(rows *sql.Rows) ([]candidate, error) {
 	var out []candidate
 	for rows.Next() {
 		var r candidate
-		if err := rows.Scan(&r.id, &r.name, &r.attempt, &r.maxAttempts, &r.periodic, &r.at, &r.retryMS, &r.timeoutMS); err != nil {
+		if err := rows.Scan(&r.id, &r.name, &r.attempt, &r.maxAttempts, &r.source, &r.at, &r.retryMS, &r.timeoutMS); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -223,7 +224,7 @@ func (s *Scheduler) resolve(ctx context.Context, r candidate, result error, expi
 		if err != nil {
 			return fmt.Errorf("ticklease: missing attempt for %s/%d: %v", r.id, r.attempt, err)
 		}
-		if r.periodic != 0 && o.finished != 0 {
+		if r.source == cronOccurrence && o.finished != 0 {
 			err = tx.updateOne(ctx, "UPDATE tl_schedules SET active_run='' WHERE name=? AND active_run=?", r.name, r.id)
 			if err != nil {
 				return fmt.Errorf("ticklease: cannot release schedule %s: %v", r.name, err)

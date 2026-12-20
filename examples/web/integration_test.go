@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-
 	"os"
 	"strings"
 	"sync/atomic"
@@ -171,8 +170,10 @@ func exerciseHTTP(t *testing.T, router string, s *tl.Scheduler, db *sql.DB) {
 		}
 		return result
 	}
-	id := call("POST", "/runs", "one", 202).ID
-	if id == "" || call("POST", "/runs", "one", 202).ID != id {
+	payload := strings.Repeat("x", tl.MaxPayloadBytes)
+	call("POST", "/runs", payload+"x", 400)
+	id := call("POST", "/runs", payload, 202).ID
+	if id == "" || call("POST", "/runs", payload, 202).ID != id {
 		t.Fatal("failed replay")
 	}
 	call("POST", "/runs", "two", 409)
