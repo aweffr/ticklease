@@ -10,76 +10,58 @@ import (
 	"time"
 )
 
-// Migrate creates missing tables and indexes for a new installation.
-// Run it as a deployment step before starting replicas. It never drops data.
-func (s *Scheduler) Migrate(ctx context.Context) error {
-	tables := []struct{ name, columns, index string }{
-		{"tl_schedules", `name VARCHAR(120) PRIMARY KEY, spec VARCHAR(240) NOT NULL,
- zone_name VARCHAR(128) NOT NULL, schedule_version BIGINT NOT NULL, next_ms BIGINT NOT NULL,
- active_run VARCHAR(64) NOT NULL`, "next_ms, name"},
-		{"tl_runs", `id VARCHAR(64) PRIMARY KEY, name VARCHAR(120) NOT NULL,
- scheduled_ms BIGINT NOT NULL, is_cron INTEGER NOT NULL, payload TEXT NOT NULL,
- status VARCHAR(16) NOT NULL, available_ms BIGINT NOT NULL, attempt INTEGER NOT NULL,
- max_attempts INTEGER NOT NULL, retry_ms BIGINT NOT NULL, timeout_ms BIGINT NOT NULL,
- worker_id VARCHAR(128) NOT NULL, last_error TEXT NOT NULL, finished_ms BIGINT NOT NULL`,
-			"status, available_ms, id"},
-		{"tl_attempts", `run_id VARCHAR(64) NOT NULL, num INTEGER NOT NULL,
- worker_id VARCHAR(128) NOT NULL, status VARCHAR(16) NOT NULL, error_text TEXT NOT NULL,
- started_ms BIGINT NOT NULL, finished_ms BIGINT NOT NULL,
- PRIMARY KEY(run_id,num)`, ""},
-	}
-	for _, t := range tables {
-		var indexes []string
-		if t.index != "" {
-			indexes = append(indexes, t.name+"_due ("+t.index+")")
-		}
-		if t.name == "tl_runs" {
-			indexes = append(indexes, "tl_runs_history (name, scheduled_ms, id)")
-		}
-		ddl := "CREATE TABLE IF NOT EXISTS " + t.name + " (" + t.columns
-		if s.dialect == MySQL {
-			for _, idx := range indexes {
-				ddl += ", INDEX " + idx
-			}
-			ddl += ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
-		} else {
-			ddl += ")"
-		}
-		if _, err := s.db.ExecContext(ctx, s.bind(ddl)); err != nil {
-			return fmt.Errorf("ticklease: create %s: %w", t.name, err)
-		}
-		if s.dialect == Postgres {
-			for _, idx := range indexes {
-				k := strings.IndexByte(idx, ' ')
-				if _, err := s.db.ExecContext(ctx, s.bind("CREATE INDEX IF NOT EXISTS "+idx[:k]+" ON "+t.name+idx[k:])); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// Validate every referenced column without fetching data or migrating on startup.
-func (s *Scheduler) checkSchema(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, s.bind(`SELECT
- s.name,s.spec,s.zone_name,s.schedule_version,s.next_ms,s.active_run,
- r.id,r.name,r.scheduled_ms,r.is_cron,r.payload,r.status,r.available_ms,r.attempt,
- r.max_attempts,r.retry_ms,r.timeout_ms,r.worker_id,r.last_error,r.finished_ms,
- a.run_id,a.num,a.worker_id,a.status,a.error_text,a.started_ms,a.finished_ms
- FROM tl_schedules s CROSS JOIN tl_runs r CROSS JOIN tl_attempts a WHERE 1=0`))
-	if err != nil {
-		return err
-	}
-	return rows.Close()
+// Only the pool can start a transaction or scan a batch. A transaction
+// receives the same SQL binding rules, with no way to re-enter the pool.
+type store struct {
+	pool *sql.DB
+	session
+}
+
+type session struct {
+	conn    executor
+	dialect Dialect
+	prefix  string
+}
+
+// Only a transaction can perform a conditional update and commit the
+// accompanying history or cursor change atomically.
+type transaction struct{ session }
+
+func (db store) in(tx *sql.Tx) session {
+	q := db.session
+	q.conn = tx
+	return q
+}
+
+func (db store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return db.pool.QueryContext(ctx, db.bind(query), args...)
+}
+
+func (q session) row(ctx context.Context, query string, args ...any) *sql.Row {
+	return q.conn.QueryRowContext(ctx, q.bind(query), args...)
+}
+
+func (q session) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return q.conn.ExecContext(ctx, q.bind(query), args...)
+}
+
+func (q session) nowMillis(ctx context.Context) (int64, error) {
+	var ms int64
+	err := q.row(ctx, "SELECT @now_ms").Scan(&ms)
+	return ms, err
 }
 
 // Now reads the writable database's current time in UTC at millisecond
 // precision. Use it to compute an explicit deadline without the host clock.
 // For immediate enqueue, pass time.Time{} instead (also inside EnqueueTx).
 func (s *Scheduler) Now(ctx context.Context) (time.Time, error) {
-	var ms int64
-	if err := s.db.QueryRowContext(ctx, s.bind("SELECT @now_ms")).Scan(&ms); err != nil {
+	ms, err := s.db.nowMillis(ctx)
+	if err != nil {
 		return time.Time{}, fmt.Errorf("ticklease: read database clock: %w", err)
 	}
 	return time.UnixMilli(ms).UTC(), nil
@@ -93,11 +75,11 @@ const (
 )
 
 // Only internal SQL templates pass through bind. None contain quoted '?'.
-func (s *Scheduler) bind(q string) string {
+func (s session) bind(q string) string {
 	// tl_ is reserved for our table and index identifiers in these templates.
 	// New validates the prefix before any SQL can be built.
-	if s.cfg.TablePrefix != "" {
-		q = strings.ReplaceAll(q, "tl_", s.cfg.TablePrefix+"_tl_")
+	if s.prefix != "" {
+		q = strings.ReplaceAll(q, "tl_", s.prefix+"_tl_")
 	}
 	if s.dialect == MySQL {
 		return strings.ReplaceAll(q, "@now_ms", mysqlMillis)
@@ -117,6 +99,15 @@ func (s *Scheduler) bind(q string) string {
 	return b.String()
 }
 
+// keepExisting applies only to replayable inserts. A cron occurrence uses
+// a strict INSERT in the same transaction that advances its cursor.
+func (s session) keepExisting(key string) string {
+	if s.dialect == Postgres {
+		return " ON CONFLICT (" + key + ") DO NOTHING"
+	}
+	return " ON DUPLICATE KEY UPDATE " + key + "=" + key
+}
+
 func filter(names []string) (string, []any) {
 	args := make([]any, 0, len(names)+1)
 	for _, name := range names {
@@ -127,8 +118,9 @@ func filter(names []string) (string, []any) {
 
 var errLost = errors.New("ticklease: stale claim")
 
-// exactlyOne turns a failed precondition into a transaction rollback.
-func exactlyOne(r sql.Result, err error) error {
+// A failed precondition must roll back the whole transaction.
+func (s transaction) updateOne(ctx context.Context, query string, args ...any) error {
+	r, err := s.exec(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -148,21 +140,25 @@ func (s *Scheduler) operation(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, min(5*time.Second, s.cfg.Lease/2))
 }
 
-func (s *Scheduler) transact(parent context.Context, fn func(context.Context, *sql.Tx) error) error {
+func (s *Scheduler) candidateTx(parent context.Context, fn func(context.Context, transaction) error) error {
 	ctx, cancel := s.operation(parent)
 	defer cancel()
-	tx, err := s.db.BeginTx(ctx, nil)
+	return s.db.transact(ctx, fn)
+}
+
+func (db store) transact(ctx context.Context, fn func(context.Context, transaction) error) error {
+	tx, err := db.pool.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(ctx, tx); err != nil {
+	if err := fn(ctx, transaction{db.in(tx)}); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Scheduler) insert(ctx context.Context, db executor, d definition, id string, at time.Time, periodic int, payload string) (sql.Result, error) {
+func (s session) insert(ctx context.Context, d definition, id string, at time.Time, periodic int, payload string) (sql.Result, error) {
 	// Both uses of a nil timestamp resolve to the same instant, on the same
 	// connection as the INSERT. In particular EnqueueTx never borrows a second one.
 	var ms any
@@ -173,12 +169,8 @@ func (s *Scheduler) insert(ctx context.Context, db executor, d definition, id st
  (id,name,scheduled_ms,is_cron,payload,status,available_ms,attempt,max_attempts,retry_ms,timeout_ms,worker_id,last_error,finished_ms)
  VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`
 	if periodic == 0 {
-		if s.dialect == Postgres {
-			query += " ON CONFLICT (id) DO NOTHING"
-		} else {
-			query += " ON DUPLICATE KEY UPDATE id=id"
-		}
+		query += s.keepExisting("id")
 	}
-	return db.ExecContext(ctx, s.bind(query),
+	return s.exec(ctx, query,
 		id, d.name, ms, periodic, payload, ms, d.maxAttempts, d.retryMS, d.timeoutMS)
 }

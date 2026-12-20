@@ -121,7 +121,7 @@ func TestPortableSQLAndErrors(t *testing.T) {
 		want string
 	}{{MySQL, q}, {Postgres, "UPDATE x SET a=$1 WHERE b=$2"}} {
 		s, _ := New(new(sql.DB), tc.d, Config{})
-		if got := s.bind(q); got != tc.want {
+		if got := s.db.bind(q); got != tc.want {
 			t.Fatal(got)
 		}
 	}
@@ -151,7 +151,7 @@ func TestTablePrefix(t *testing.T) {
 			if prefix != "" {
 				base = prefix + "_tl_"
 			}
-			got := s.bind("CREATE INDEX tl_schedules_due ON tl_schedules (next_ms, name)")
+			got := s.db.bind("CREATE INDEX tl_schedules_due ON tl_schedules (next_ms, name)")
 			if got != "CREATE INDEX "+base+"schedules_due ON "+base+"schedules (next_ms, name)" {
 				t.Fatal(got)
 			}

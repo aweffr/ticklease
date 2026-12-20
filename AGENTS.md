@@ -6,7 +6,8 @@ The root package is a library.
 
 ## Change map
 
-- `scheduler.go` owns registration, validation and lifecycle. `store.go` owns schema creation and bind parameters.
+- `scheduler.go` owns registration, validation and lifecycle.
+  `schema.go` defines tables, indexes and startup checks. `store.go` binds SQL and scopes transactions.
 - `schedule.go` owns calendar calculation, schedule publication and the cron cursor.
 - `claims.go` handles claim, renewal and recovery transactions.
   `worker.go` runs handlers with cancellation. `history.go` handles one-shot enqueue and history.

@@ -25,7 +25,7 @@ type Request struct {
 // Different payloads or explicit times (to the millisecond) return ErrConflict.
 // A zero At never changes an existing schedule.
 func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
-	id, err := s.enqueue(ctx, s.db, req)
+	id, err := s.enqueue(ctx, nil, req)
 	if err == nil {
 		s.wake()
 	}
@@ -44,12 +44,7 @@ func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, req Request) (str
 	return s.enqueue(ctx, tx, req)
 }
 
-type executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (string, error) {
+func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
 	s.mu.RLock()
 	d, ok := s.jobs[req.Job]
 	s.mu.RUnlock()
@@ -61,13 +56,17 @@ func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (stri
 	case len(req.Payload) > 49149:
 		return "", errors.New("ticklease: payload exceeds 49149 bytes")
 	}
+	db := s.db.session
+	if tx != nil {
+		db = s.db.in(tx)
+	}
 	id := s.runID("once", req.Job, req.Key)
 	data := base64.StdEncoding.EncodeToString(req.Payload)
 	query := "SELECT scheduled_ms,payload FROM tl_runs WHERE id=?"
 	match := func(query string) (string, error) {
 		var stored string
 		var at int64
-		if err := db.QueryRowContext(ctx, s.bind(query), id).Scan(&at, &stored); err != nil {
+		if err := db.row(ctx, query, id).Scan(&at, &stored); err != nil {
 			return "", err
 		}
 		if data != stored || (!req.At.IsZero() && at != req.At.UnixMilli()) {
@@ -78,18 +77,18 @@ func (s *Scheduler) enqueue(ctx context.Context, db executor, req Request) (stri
 	// An upsert on an existing MySQL row would hold an exclusive lock
 	// until commit and could prevent a running job from renewing its lease.
 	// The request fields are immutable, so a visible match needs no lock.
-	if _, transactional := db.(*sql.Tx); s.dialect == MySQL && transactional {
+	if db.dialect == MySQL && tx != nil {
 		if existing, err := match(query); !errors.Is(err, sql.ErrNoRows) {
 			return existing, err
 		}
 	}
-	res, err := s.insert(ctx, db, d, id, req.At, 0, data)
+	res, err := db.insert(ctx, d, id, req.At, 0, data)
 	if err != nil {
 		return "", err
 	}
 	// Read in a separate statement: a concurrent insert that caused a
 	// PostgreSQL conflict might not be visible in the INSERT's snapshot.
-	if s.dialect == Postgres {
+	if db.dialect == Postgres {
 		n, err := res.RowsAffected()
 		if err != nil {
 			return "", err
@@ -153,7 +152,7 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 
 // GetRun returns sql.ErrNoRows if id is unknown.
 func (s *Scheduler) GetRun(ctx context.Context, id string) (Run, error) {
-	return scanRun(s.db.QueryRowContext(ctx, s.bind(runQuery+" WHERE id=?"), id))
+	return scanRun(s.db.row(ctx, runQuery+" WHERE id=?", id))
 }
 
 // Runs lists up to limit occurrences (1..1000) in descending scheduled order.
@@ -161,7 +160,7 @@ func (s *Scheduler) Runs(ctx context.Context, name string, limit int) ([]Run, er
 	if limit < 1 || limit > 1000 {
 		return nil, errors.New("ticklease: limit must be 1..1000")
 	}
-	rows, err := s.db.QueryContext(ctx, s.bind(runQuery+" WHERE name=? ORDER BY scheduled_ms DESC,id DESC LIMIT ?"), name, limit)
+	rows, err := s.db.query(ctx, runQuery+" WHERE name=? ORDER BY scheduled_ms DESC,id DESC LIMIT ?", name, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -179,8 +178,8 @@ func (s *Scheduler) Runs(ctx context.Context, name string, limit int) ([]Run, er
 
 // Attempts returns the full history of a run in increasing attempt order.
 func (s *Scheduler) Attempts(ctx context.Context, id string) ([]Attempt, error) {
-	rows, err := s.db.QueryContext(ctx, s.bind(`SELECT num,worker_id,status,error_text,started_ms,finished_ms
- FROM tl_attempts WHERE run_id=? ORDER BY num`), id)
+	rows, err := s.db.query(ctx, `SELECT num,worker_id,status,error_text,started_ms,finished_ms
+ FROM tl_attempts WHERE run_id=? ORDER BY num`, id)
 	if err != nil {
 		return nil, err
 	}

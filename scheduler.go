@@ -83,8 +83,7 @@ type runPolicy struct {
 // Scheduler owns no database connections beyond the supplied pool.
 // Register all jobs before calling Start or Run. A Scheduler is single-use.
 type Scheduler struct {
-	db          *sql.DB
-	dialect     Dialect
+	db          store
 	cfg         Config
 	mu          sync.RWMutex
 	done        chan struct{}
@@ -132,7 +131,10 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 	case len(cfg.WorkerID) > 128 || clean(cfg.WorkerID) != cfg.WorkerID:
 		return nil, errors.New("ticklease: WorkerID must be valid UTF-8 without NUL, up to 128 bytes")
 	}
-	return &Scheduler{db: db, dialect: dialect, cfg: cfg, jobs: make(map[string]definition), ready: make(chan struct{}, 1)}, nil
+	return &Scheduler{
+		db:  store{pool: db, session: session{conn: db, dialect: dialect, prefix: cfg.TablePrefix}},
+		cfg: cfg, jobs: make(map[string]definition), ready: make(chan struct{}, 1),
+	}, nil
 }
 
 // Register adds a handler locally. Names are lowercase ASCII and unique.
@@ -187,8 +189,8 @@ func (s *Scheduler) Register(j Job) error {
 // Keep existing IDs for the default tables. Distinct namespaces must not
 // collide when their handlers use RunID to deduplicate at a shared service.
 func (s *Scheduler) runID(kind, name, key string) string {
-	if s.cfg.TablePrefix != "" {
-		kind = "ns\x00" + s.cfg.TablePrefix + "\x00" + kind
+	if s.db.prefix != "" {
+		kind = "ns\x00" + s.db.prefix + "\x00" + kind
 	}
 	sum := sha256.Sum256([]byte(kind + "\x00" + name + "\x00" + key))
 	return hex.EncodeToString(sum[:])

@@ -2,7 +2,6 @@ package ticklease
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -83,36 +82,29 @@ func (s *Scheduler) syncSchedules(ctx context.Context, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, name := range names {
-		if err := s.ensureSchedule(ctx, tx, s.jobs[name]); err != nil {
-			return fmt.Errorf("ticklease: initialize %s: %w", name, err)
+	return s.db.transact(ctx, func(ctx context.Context, tx transaction) error {
+		for _, name := range names {
+			if err := tx.ensureSchedule(ctx, s.jobs[name]); err != nil {
+				return fmt.Errorf("ticklease: initialize %s: %w", name, err)
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
-func (s *Scheduler) ensureSchedule(ctx context.Context, tx *sql.Tx, d definition) error {
+func (tx transaction) ensureSchedule(ctx context.Context, d definition) error {
 	// Version zero exists only inside the creating transaction. Insert before
 	// locking so concurrent first starts don't both lock a missing row.
 	init := `INSERT INTO tl_schedules (name,spec,zone_name,schedule_version,next_ms,active_run)
  VALUES (?,?,?,0,0,'')`
-	if s.dialect == Postgres {
-		init += " ON CONFLICT (name) DO NOTHING"
-	} else {
-		init += " ON DUPLICATE KEY UPDATE name=name"
-	}
-	if _, err := tx.ExecContext(ctx, s.bind(init), d.name, d.spec, d.zone); err != nil {
+	init += tx.keepExisting("name")
+	if _, err := tx.exec(ctx, init, d.name, d.spec, d.zone); err != nil {
 		return err
 	}
 	var stored rule
 	var version, next int64
-	err := tx.QueryRowContext(ctx, s.bind(`SELECT spec,zone_name,schedule_version,next_ms
- FROM tl_schedules WHERE name=? FOR UPDATE`), d.name).Scan(&stored.spec, &stored.zone, &version, &next)
+	err := tx.row(ctx, `SELECT spec,zone_name,schedule_version,next_ms
+ FROM tl_schedules WHERE name=? FOR UPDATE`, d.name).Scan(&stored.spec, &stored.zone, &version, &next)
 	if err != nil {
 		return err
 	}
@@ -126,8 +118,8 @@ func (s *Scheduler) ensureSchedule(ctx context.Context, tx *sql.Tx, d definition
 	if version == 0 || changed {
 		// Take time after acquiring the lock. Preserve one overdue occurrence
 		// and any active run, including retries, through a schedule change.
-		var now int64
-		if err := tx.QueryRowContext(ctx, s.bind("SELECT @now_ms")).Scan(&now); err != nil {
+		now, err := tx.nowMillis(ctx)
+		if err != nil {
 			return err
 		}
 		if version == 0 || next > now {
@@ -138,7 +130,7 @@ func (s *Scheduler) ensureSchedule(ctx context.Context, tx *sql.Tx, d definition
 			next = at.UnixMilli()
 		}
 	}
-	return exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`), d.spec, d.zone, d.version, next, d.name))
+	return tx.updateOne(ctx, `UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`, d.spec, d.zone, d.version, next, d.name)
 }
 
 type dueSchedule struct {
@@ -151,8 +143,8 @@ func (s *Scheduler) dueSchedules(ctx context.Context, names []string) ([]dueSche
 	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
- WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT ?`), append(args, batchSize)...)
+	rows, err := s.db.query(read, `SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
+ WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT ?`, append(args, batchSize)...)
 	if err != nil {
 		return nil, err
 	}
@@ -200,14 +192,14 @@ func (s *Scheduler) fire(ctx context.Context, due dueSchedule) error {
 		return errors.New("no later occurrence")
 	}
 	id := s.runID("cron", due.name, strconv.FormatInt(due.at, 10))
-	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET next_ms=?, active_run=?
- WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`),
-			next.UnixMilli(), id, due.name, due.version, due.at))
+	return s.candidateTx(ctx, func(ctx context.Context, tx transaction) error {
+		err := tx.updateOne(ctx, `UPDATE tl_schedules SET next_ms=?, active_run=?
+ WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`,
+			next.UnixMilli(), id, due.name, due.version, due.at)
 		if err != nil {
 			return err
 		}
-		_, err = s.insert(ctx, tx, d, id, time.UnixMilli(due.at), 1, "")
+		_, err = tx.insert(ctx, d, id, time.UnixMilli(due.at), 1, "")
 		return err
 	})
 }
