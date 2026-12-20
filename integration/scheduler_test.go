@@ -77,6 +77,7 @@ func TestDatabases(t *testing.T) {
 			run("database_clock", databaseClock)
 			run("downtime_and_overlap", downtime)
 			run("shutdown_success", shutdownSuccess)
+			run("graceful_shutdown", gracefulShutdown)
 			run("timeout", timeout)
 			run("shutdown_and_restart", shutdown)
 			run("stale_owner", func(t *testing.T, f fixture) { staleOwner(t, f, false) })
@@ -109,19 +110,14 @@ func (f fixture) node(t *testing.T, id string, job tl.Job) *tl.Scheduler {
 // Stop and join workers before the next subtest shares the same database.
 func start(t *testing.T, s *tl.Scheduler) func() {
 	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	startup, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	err := s.Start(startup)
+	cancel()
+	check(t, err)
 	stop := sync.OnceFunc(func() {
-		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Error(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("Run did not stop after cancellation")
-		}
+		drain, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		check(t, s.Shutdown(drain))
 	})
 	t.Cleanup(stop)
 	return stop
@@ -375,6 +371,7 @@ func shutdown(t *testing.T, f fixture) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler did not start")
 	}
+	interrupt(t, first)
 	stop()
 	second := f.node(t, "second", job)
 	start(t, second)
@@ -434,7 +431,7 @@ func staleOwner(t *testing.T, f fixture, shutdown bool) {
 		t.Fatal("first worker did not acquire connection")
 	}
 	if shutdown {
-		go stop() // Run waits for the handler, which is still blocked on release.
+		interrupt(t, first)
 	}
 	select {
 	case cause := <-cancelled:

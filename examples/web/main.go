@@ -70,7 +70,6 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 	if migrate {
 		return s.Migrate(startup)
 	}
-	cancel()
 
 	if err := s.Register(ticklease.Job{
 		Name: jobName, Cron: "@every 10s", TimeZone: "UTC",
@@ -84,9 +83,15 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 		return err
 	}
 
+	if err := s.Start(startup); err != nil {
+		return err
+	}
+	cancel()
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return err
+		drain, done := context.WithTimeout(context.Background(), 10*time.Second)
+		defer done()
+		return errors.Join(err, s.Shutdown(drain))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /runs", history(s.Runs))
@@ -98,12 +103,8 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	jobs := make(chan error, 1)
 	web := make(chan error, 1)
-	go func() {
-		defer stop()
-		jobs <- s.Run(ctx)
-	}()
+
 	go func() {
 		defer stop()
 		logger.Info("serving run history", "url", "http://"+ln.Addr().String()+"/runs")
@@ -112,6 +113,8 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 	<-ctx.Done()
 	drain, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	jobs := make(chan error, 1)
+	go func() { jobs <- s.Shutdown(drain) }()
 	shutdownErr := srv.Shutdown(drain)
 	if shutdownErr != nil {
 		_ = srv.Close()
@@ -120,12 +123,7 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int) error
 	if errors.Is(httpErr, http.ErrServerClosed) {
 		httpErr = nil
 	}
-	select {
-	case jobErr := <-jobs:
-		return errors.Join(jobErr, httpErr, shutdownErr)
-	case <-drain.Done():
-		return errors.Join(drain.Err(), httpErr, shutdownErr)
-	}
+	return errors.Join(<-jobs, httpErr, shutdownErr)
 }
 
 // Expose only the fields needed here. Production handlers may put private

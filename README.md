@@ -71,7 +71,10 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 - MySQL 使用 `ticklease.MySQL`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
 - PostgreSQL 使用 `ticklease.Postgres`，可选 `github.com/jackc/pgx/v5/stdlib`。
 - 所有调度读写都连接同一个可写主库。需要独立的任务空间时可设置 `TablePrefix`。
-- 每个调度器只调用一次 `Run`。它在启动时检查三张表的必需字段，缺失时直接返回错误，成功后阻塞轮询。用进程生命周期控制它，取消上下文后停止新一轮调度并等待处理函数退出。HTTP 服务的启动、错误处理和关闭见 [examples/web/main.go](examples/web/main.go)。
+- Web 服务在开始监听前调用 `s.Start(startupCtx)`，同步检查表和计划。成功后即可释放启动上下文。
+- 收到退出信号后，用独立的限时上下文并行关闭 HTTP 服务和调度器。
+  `s.Shutdown(ctx)` 先停止领取，等待在途任务完成并回写，最后由应用关闭数据库。见 [Web 示例](examples/web/main.go)。
+- 独立任务进程用 `s.Run(ctx)` 阻塞运行。取消后最多等待 30 秒。每个调度器只能启动一次。
 
 ## 数据库时钟和表前缀
 

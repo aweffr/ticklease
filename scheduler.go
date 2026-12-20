@@ -73,14 +73,15 @@ type definition struct {
 }
 
 // Scheduler owns no database connections beyond the supplied pool.
-// Register all jobs before calling Run. A Scheduler is single-use.
+// Register all jobs before calling Start or Run. A Scheduler is single-use.
 type Scheduler struct {
-	db      *sql.DB
-	dialect Dialect
-	cfg     Config
-	mu      sync.RWMutex
-	started bool
-	jobs    map[string]definition
+	db          *sql.DB
+	dialect     Dialect
+	cfg         Config
+	mu          sync.RWMutex
+	done        chan struct{}
+	stop, abort context.CancelFunc
+	jobs        map[string]definition
 }
 
 // PostgreSQL's longest explicit index name is <prefix>_tl_schedules_due (63 bytes).
@@ -131,8 +132,8 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 func (s *Scheduler) Register(j Job) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		return errors.New("ticklease: registration after Run")
+	if s.done != nil {
+		return errors.New("ticklease: registration after start")
 	}
 	if !nameRE.MatchString(j.Name) {
 		return fmt.Errorf("ticklease: Name must match %s", nameRE)
@@ -231,47 +232,105 @@ type permanent struct{ error }
 
 func (e permanent) Unwrap() error { return e.error }
 
-// Run checks the schema, initializes missing schedules and polls immediately.
-// It returns an error on startup failure, or nil after cancellation.
-// Cancellation stops new claims, cancels handlers and waits for them to return.
-// Handlers must honor their context. Transient poll failures are logged and
-// retried on a later poll.
-func (s *Scheduler) Run(ctx context.Context) error {
+// Start validates the schema and initializes schedules before returning.
+// ctx limits startup only. On success the caller must call Shutdown.
+func (s *Scheduler) Start(ctx context.Context) error {
 	s.mu.Lock()
-	if s.started {
+	if s.done != nil {
 		s.mu.Unlock()
-		return errors.New("ticklease: Run already called, create a new Scheduler")
+		return errors.New("ticklease: scheduler already started")
 	}
 	if len(s.jobs) == 0 {
 		s.mu.Unlock()
-		return errors.New("ticklease: register a job before Run")
+		return errors.New("ticklease: register a job before Start")
 	}
-	s.started = true
+	startup, cancel := context.WithCancel(ctx)
+	defer cancel()
+	base := context.WithoutCancel(ctx)
+	poll, stop := context.WithCancel(base)
+	tasks, abort := context.WithCancel(base)
+	s.done = make(chan struct{})
+	s.stop = func() { cancel(); stop() }
+	s.abort = abort
 	s.mu.Unlock()
-	if ctx.Err() != nil {
-		return nil
+
+	names, periodic, err := s.initialize(startup)
+	if err != nil {
+		stop()
+		abort()
+		close(s.done)
+		return err
+	}
+	go func() {
+		defer close(s.done)
+		defer abort()
+		s.loop(poll, tasks, names, periodic)
+	}()
+	return nil
+}
+
+func (s *Scheduler) initialize(ctx context.Context) ([]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	if err := s.checkSchema(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return fmt.Errorf("ticklease: check database schema (run Migrate for a new installation): %w", err)
+		return nil, nil, fmt.Errorf("ticklease: check database schema (run Migrate for a new installation): %w", err)
 	}
 	var names, periodic []string
 	for name, d := range s.jobs {
 		names = append(names, name)
 		if d.plan != nil {
 			if err := s.ensureSchedule(ctx, d); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("ticklease: initialize %s: %w", name, err)
+				return nil, nil, fmt.Errorf("ticklease: initialize %s: %w", name, err)
 			}
 			periodic = append(periodic, name)
 		}
 	}
 	slices.Sort(names)
 	slices.Sort(periodic)
+	return names, periodic, ctx.Err()
+}
+
+// Shutdown stops scheduling and waits for committed claims, including their
+// heartbeats and final writes. If ctx expires it cancels handlers and returns
+// ctx.Err(). Call Shutdown again to wait for those handlers to exit.
+func (s *Scheduler) Shutdown(ctx context.Context) error {
+	s.mu.RLock()
+	done, stop, abort := s.done, s.stop, s.abort
+	s.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		abort()
+		return ctx.Err()
+	}
+}
+
+// Run starts a standalone scheduler. Canceling ctx allows 30 seconds for
+// in-flight work to finish. Use Start and Shutdown for a custom grace period.
+func (s *Scheduler) Run(ctx context.Context) error {
+	if err := s.Start(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return s.Shutdown(drain)
+	}
+}
+
+func (s *Scheduler) loop(ctx, tasks context.Context, names, periodic []string) {
 	slots := make(chan struct{}, s.cfg.Concurrency)
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -281,14 +340,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		if len(periodic) > 0 {
 			s.report(ctx, "schedule", s.fireDue(ctx, periodic))
 		}
-		s.report(ctx, "dispatch", s.dispatch(ctx, names, slots, &wg))
+		s.report(ctx, "dispatch", s.dispatch(ctx, tasks, names, slots, &wg))
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
 		}
 	}
-	return nil
 }
 
 func (s *Scheduler) report(ctx context.Context, op string, err error) {

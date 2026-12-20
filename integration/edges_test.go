@@ -201,6 +201,63 @@ func shutdownSuccess(t *testing.T, f fixture) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("not started")
 	}
+	interrupt(t, s)
 	stop()
 	finished(t, s, id, "succeeded", "succeeded")
+}
+
+func interrupt(t *testing.T, s *tl.Scheduler) {
+	t.Helper()
+	drain, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Shutdown(drain); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected shutdown deadline, got %v", err)
+	}
+}
+
+func gracefulShutdown(t *testing.T, f fixture) {
+	ctx := t.Context()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	job := tl.Job{Name: f.name, MaxAttempts: 1, Handler: func(ctx context.Context, task tl.Task) error {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}}
+	s := f.node(t, "draining", job)
+	id, err := s.Enqueue(ctx, f.name, "first", time.Time{}, nil)
+	check(t, err)
+	start(t, s)
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("task did not start")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Shutdown(ctx) }()
+	other := f.node(t, "other", job)
+	start(t, other)
+	select {
+	case err := <-stopped:
+		t.Fatalf("did not wait for handler: %v", err)
+	case <-time.After(2 * lease):
+	}
+	next, err := s.Enqueue(ctx, f.name, "second", time.Time{}, nil)
+	check(t, err)
+	close(release)
+	check(t, <-stopped)
+	finished(t, s, id, "succeeded", "succeeded")
+	finished(t, other, next, "succeeded", "succeeded")
+	r, err := s.GetRun(ctx, next)
+	check(t, err)
+	if calls.Load() != 2 || r.WorkerID != "other" {
+		t.Fatalf("unexpected claims: %d %+v", calls.Load(), r)
+	}
 }

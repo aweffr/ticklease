@@ -169,3 +169,24 @@ func TestRunIDNamespaceWithBinaryKey(t *testing.T) {
 		t.Fatal("a binary key impersonated another namespace")
 	}
 }
+
+func TestCanceledStart(t *testing.T) {
+	s, err := New(new(sql.DB), Postgres, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Register(Job{Name: "job", Handler: noop}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := s.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(t.Context()); err == nil {
+		t.Fatal("second Start succeeded")
+	}
+}

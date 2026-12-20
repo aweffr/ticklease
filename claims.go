@@ -24,7 +24,7 @@ type claim struct {
 }
 
 // Candidate reads don't hold locks. Only the conditional UPDATE can win.
-func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan struct{}, wg *sync.WaitGroup) error {
+func (s *Scheduler) dispatch(ctx, tasks context.Context, names []string, slots chan struct{}, wg *sync.WaitGroup) error {
 	in, args := filter(names)
 	// Separate scans let expired leases reach a terminal state even if this
 	// process's handler slots are all occupied.
@@ -68,7 +68,7 @@ func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan str
 			slots <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-slots }()
-				s.execute(ctx, c)
+				s.execute(tasks, c)
 			})
 		}
 	}
