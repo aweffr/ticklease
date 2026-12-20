@@ -1,0 +1,15 @@
+# Local credentials and developer workspace
+.env
+.env.*
+*.local
+go.work
+go.work.sum
+
+# Build and test outputs
+/bin/
+/examples/web/web
+*.test
+*.out
+*.prof
+coverage.html
+.DS_Store
