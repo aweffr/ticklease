@@ -22,7 +22,8 @@
 
 ## v1.0.0 实测
 
-在 Linux amd64 上使用 Go 1.25.0 和 `-race -count=1`，连接各版本的真实数据库，执行 `SELECT VERSION()` 确认版本。使用 [v1.0.0 的库代码](https://github.com/aweffr/ticklease/tree/v1.0.0)，驱动版本见 [go.mod](go.mod)。
+在 Linux amd64 上使用 Go 1.25.0 和 `-race -count=1`，连接各版本的真实数据库，执行 `SELECT VERSION()` 确认版本。
+使用 [v1.0.0 的库代码](https://github.com/aweffr/ticklease/tree/v1.0.0)，驱动版本见 [go.mod](go.mod)。
 
 | 版本线 | 本地 Go 1.25.0 | GitHub Actions 的 Go 1.25.14 和 1.27.5 |
 | --- | --- | --- |
@@ -37,7 +38,12 @@
 | PostgreSQL 18 | 18.0、18.7 | 18.7 |
 | PostgreSQL 19 | 19.0 | 19.0 |
 
-每个服务端与 Go 版本组合均通过下列 14 项用例。本地共 16 × 14 = 224 项。[GitHub Actions 实测记录](https://github.com/aweffr/ticklease/actions/runs/50603123852) 共 2 × 10 × 14 = 280 项。两轮合计覆盖 17 个不同的数据库版本。MySQL 使用 InnoDB。测试记录对应表中具体的补丁版本。
+每个服务端与 Go 版本组合均通过下列 14 项用例。
+本地共 16 × 14 = 224 项。
+[GitHub Actions 实测记录](https://github.com/aweffr/ticklease/actions/runs/50603123852) 共 2 × 10 × 14 = 280 项。
+两轮合计覆盖 17 个不同的数据库版本。
+MySQL 使用 InnoDB。
+测试记录对应表中具体的补丁版本。
 
 [与发布标签的差异](https://github.com/aweffr/ticklease/compare/v1.0.0...b53016ef278575d6b8f921c57b96cc7429ffdad2) 仅涉及测试、工作流与文档。持续测试跟随各版本线的官方镜像更新，实际服务端版本见每次工作流的摘要和集成测试日志。
 
