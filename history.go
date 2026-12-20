@@ -5,15 +5,19 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"time"
 )
 
-// ErrConflict means an existing key has different data or an explicit time.
+// ErrConflict means the payload differs or the caller supplied a non-zero
+// schedule time that differs from the original time at millisecond resolution.
 var ErrConflict = errors.New("ticklease: conflicting use of an enqueue key")
 
 // Enqueue schedules a one-shot run. A zero time means now. Retrying with the
 // same name and key returns the original ID, even after completion. A key is
 // scoped to a job name and must be non-empty. Payloads are limited to 49,149 bytes.
+// Reuse the same payload and explicit time across retries to avoid ErrConflict.
+// A zero time skips the time comparison and never reschedules an existing run.
 func (s *Scheduler) Enqueue(ctx context.Context, name, key string, at time.Time, payload []byte) (string, error) {
 	return s.enqueue(ctx, nil, name, key, at, payload)
 }
@@ -33,8 +37,13 @@ func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, a
 	s.mu.RLock()
 	d, ok := s.jobs[name]
 	s.mu.RUnlock()
-	if !ok || key == "" || len(payload) > 49149 {
-		return "", errors.New("ticklease: unknown job, missing key or oversized payload")
+	switch {
+	case !ok:
+		return "", fmt.Errorf("ticklease: unregistered job %q", name)
+	case key == "":
+		return "", errors.New("ticklease: enqueue key must not be empty")
+	case len(payload) > 49149:
+		return "", errors.New("ticklease: payload exceeds 49149 bytes")
 	}
 	id := runID("once", name, key)
 	data := base64.StdEncoding.EncodeToString(payload)
@@ -66,8 +75,19 @@ func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, a
 	return id, nil
 }
 
+// Values for Run.Status and Attempt.Status.
+const (
+	StatusPending   = "pending"   // Run only, waiting for its first claim or retry.
+	StatusRunning   = "running"   // Claimed and not yet resolved.
+	StatusSucceeded = "succeeded" // Successful completion.
+	StatusFailed    = "failed"    // Failed attempt or terminally failed run.
+	StatusExpired   = "expired"   // Attempt only, lease expired without a result.
+)
+
 // Run is one occurrence. Timestamps are UTC. AvailableAt is the next claim
-// time for pending runs and the lease expiry for running ones.
+// time for pending runs and the lease expiry for running ones. It is zero
+// for terminal runs. Attempt counts committed claims, including crashes.
+// WorkerID is the most recent claimant and may remain set after completion.
 type Run struct {
 	ID, Name, Status, LastError, WorkerID string
 	Attempt, MaxAttempts                  int
@@ -75,6 +95,7 @@ type Run struct {
 }
 
 // Attempt is one durable claim, including claims whose process crashed.
+// Number starts at 1. For StatusExpired, FinishedAt is the UTC detection time.
 type Attempt struct {
 	Number                  int
 	WorkerID, Status, Error string

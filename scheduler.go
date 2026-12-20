@@ -32,10 +32,10 @@ const (
 // Config's zero value uses a one-second poll, a 30-second lease, four
 // concurrent handlers, a generated worker ID, and slog.Default().
 type Config struct {
-	PollInterval time.Duration
-	Lease        time.Duration
-	Concurrency  int
-	WorkerID     string
+	PollInterval time.Duration // At least 1 ms.
+	Lease        time.Duration // At least 300 ms. Allow for clock skew and database latency.
+	Concurrency  int           // Maximum concurrent handlers per process (1..1024).
+	WorkerID     string        // Optional diagnostic ID, up to 128 UTF-8 bytes.
 	Logger       *slog.Logger
 }
 
@@ -43,13 +43,15 @@ type Config struct {
 // the initial claim and defaults to three. RetryDelay defaults to one second.
 // Timeout limits each attempt separately and defaults to five minutes.
 type Job struct {
-	Name        string
-	Cron        string
-	TimeZone    string
-	MaxAttempts int
+	Name        string // Unique across jobs sharing a database.
+	Cron        string // Five fields or a descriptor. Leave empty for one-shot jobs.
+	TimeZone    string // IANA time zone, defaults to UTC.
+	MaxAttempts int    // Includes crashed claims. Set to 1 to disable retries.
 	RetryDelay  time.Duration
 	Timeout     time.Duration
-	Handler     func(context.Context, Task) error
+	// Handler must honor cancellation. Return nil on success, Permanent(err)
+	// to stop, or any other error to retry within the remaining budget.
+	Handler func(context.Context, Task) error
 }
 
 // Task is a snapshot of a claimed run. Attempt increases on every claim.
@@ -82,8 +84,11 @@ var nameRE = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,119}$")
 
 // New validates configuration without contacting the database.
 func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
-	if db == nil || (dialect != MySQL && dialect != Postgres) {
-		return nil, errors.New("ticklease: expected a database and MySQL or Postgres dialect")
+	if db == nil {
+		return nil, errors.New("ticklease: nil database")
+	}
+	if dialect != MySQL && dialect != Postgres {
+		return nil, fmt.Errorf("ticklease: unsupported dialect %q, use MySQL or Postgres", dialect)
 	}
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = time.Second
@@ -100,8 +105,15 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = rand.Text()
 	}
-	if cfg.PollInterval < time.Millisecond || cfg.Lease < 300*time.Millisecond || cfg.Concurrency < 1 || cfg.Concurrency > 1024 || len(cfg.WorkerID) > 128 || clean(cfg.WorkerID) != cfg.WorkerID {
-		return nil, errors.New("ticklease: invalid poll interval, lease, concurrency or worker ID")
+	switch {
+	case cfg.PollInterval < time.Millisecond:
+		return nil, errors.New("ticklease: PollInterval must be at least 1ms")
+	case cfg.Lease < 300*time.Millisecond:
+		return nil, errors.New("ticklease: Lease must be at least 300ms")
+	case cfg.Concurrency < 1 || cfg.Concurrency > 1024:
+		return nil, errors.New("ticklease: Concurrency must be 1..1024")
+	case len(cfg.WorkerID) > 128 || clean(cfg.WorkerID) != cfg.WorkerID:
+		return nil, errors.New("ticklease: WorkerID must be valid UTF-8 without NUL, up to 128 bytes")
 	}
 	return &Scheduler{db: db, dialect: dialect, cfg: cfg, jobs: make(map[string]definition)}, nil
 }
@@ -115,8 +127,11 @@ func (s *Scheduler) Register(j Job) error {
 	if s.started {
 		return errors.New("ticklease: registration after Run")
 	}
-	if !nameRE.MatchString(j.Name) || j.Handler == nil {
-		return errors.New("ticklease: invalid job name or missing handler")
+	if !nameRE.MatchString(j.Name) {
+		return fmt.Errorf("ticklease: Name must match %s", nameRE)
+	}
+	if j.Handler == nil {
+		return fmt.Errorf("ticklease: missing Handler for %q", j.Name)
 	}
 	if _, ok := s.jobs[j.Name]; ok {
 		return fmt.Errorf("ticklease: duplicate job %q", j.Name)
@@ -130,8 +145,13 @@ func (s *Scheduler) Register(j Job) error {
 	if j.RetryDelay == 0 {
 		j.RetryDelay = time.Second
 	}
-	if j.MaxAttempts < 1 || j.MaxAttempts > 1_000_000 || j.Timeout < time.Millisecond || j.RetryDelay < time.Millisecond {
-		return fmt.Errorf("ticklease: invalid attempt policy for %q", j.Name)
+	switch {
+	case j.MaxAttempts < 1 || j.MaxAttempts > 1_000_000:
+		return fmt.Errorf("ticklease: MaxAttempts for %q must be 1..1000000", j.Name)
+	case j.Timeout < time.Millisecond:
+		return fmt.Errorf("ticklease: Timeout for %q must be at least 1ms", j.Name)
+	case j.RetryDelay < time.Millisecond:
+		return fmt.Errorf("ticklease: RetryDelay for %q must be at least 1ms", j.Name)
 	}
 	if j.TimeZone == "" {
 		j.TimeZone = "UTC"
@@ -197,15 +217,20 @@ type permanent struct{ error }
 
 func (e permanent) Unwrap() error { return e.error }
 
-// Run initializes missing schedules, polls immediately, then blocks until
-// cancellation. Cancellation stops new claims, cancels handlers and waits for
-// them to return. Handlers must honor their context. Transient poll failures
-// are logged and retried on a later poll.
+// Run checks the schema, initializes missing schedules and polls immediately.
+// It returns an error on startup failure, or nil after cancellation.
+// Cancellation stops new claims, cancels handlers and waits for them to return.
+// Handlers must honor their context. Transient poll failures are logged and
+// retried on a later poll.
 func (s *Scheduler) Run(ctx context.Context) error {
 	s.mu.Lock()
-	if s.started || len(s.jobs) == 0 {
+	if s.started {
 		s.mu.Unlock()
-		return errors.New("ticklease: Run requires a fresh scheduler with registered jobs")
+		return errors.New("ticklease: Run already called, create a new Scheduler")
+	}
+	if len(s.jobs) == 0 {
+		s.mu.Unlock()
+		return errors.New("ticklease: register a job before Run")
 	}
 	s.started = true
 	s.mu.Unlock()

@@ -1,0 +1,31 @@
+# Working on ticklease
+
+Start with [README.md](README.md) for integration and [DESIGN.md](DESIGN.md) for concurrency semantics. The runnable HTTP service is in [examples/web](examples/web). The root package is a library.
+
+## Change map
+
+- `scheduler.go` owns registration, validation and lifecycle. `store.go` owns schema creation, bind parameters and the cron cursor.
+- `claims.go` handles claim, renewal and recovery transactions. `worker.go` runs handlers with cancellation. `history.go` handles one-shot enqueue and history.
+- `internal/cron` contains an adapted upstream parser. Keep its license, attribution, test cases and change notes together.
+- Keep the root module compatible with Go 1.25.0 and free of external modules. Database drivers live in separate modules.
+
+## Invariants
+
+- Only a committed conditional update can authorize work. Never hold a database transaction while calling a handler.
+- A claim increments the attempt and creates its history row atomically. Crashes consume the same budget as other attempts. A stale attempt must never change its successor, including under an identical worker ID.
+- Preserve stable run IDs, millisecond timestamps and both SQL dialects. External effects must tolerate duplicate calls.
+- Changes to scheduling or persistence need regression tests. Update the public examples and design when behavior changes.
+
+## Verification
+
+Run these commands at the repository root. Set `MYSQL_DSN` and `POSTGRES_DSN` to disposable databases for integration tests. A missing variable skips that backend. Never commit a connection string containing real credentials.
+
+```sh
+gofmt -l .
+GOPROXY=off go list -m all    # Only github.com/aweffr/ticklease
+go vet ./... && go test -race -count=1 ./...
+(cd examples/web && go vet ./... && go test -race -count=1 ./...)
+(cd integration && go vet ./... && go test -race -count=1 -v ./...)
+```
+
+Commit subjects use `type(scope): description`, for example `fix(worker): cancel a handler on lease loss`. Keep unrelated changes in separate commits.

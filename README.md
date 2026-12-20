@@ -7,7 +7,7 @@
 
 **核心库没有外部 Go 模块依赖。** [内置解析器](internal/cron) 源自 robfig/cron v3.0.1，保留上游 MIT 许可。数据库连接池和驱动由应用提供。
 
-[并发与故障设计](DESIGN.md) · [可运行的 HTTP 示例](examples/web) · [双库集成测试](integration)
+[可编译的接入示例](example_test.go) · [并发与故障设计](DESIGN.md) · [可运行的 HTTP 示例](examples/web) · [双库集成测试](integration)
 
 ## 使用场景
 
@@ -71,7 +71,7 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 - MySQL 使用 `ticklease.MySQL`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
 - PostgreSQL 使用 `ticklease.Postgres`，可选 `github.com/jackc/pgx/v5/stdlib`。
 - 所有调度读写都连接同一个可写主库。不同应用共用表时请给任务名加业务前缀。
-- `Run` 会阻塞。用进程生命周期控制它，取消上下文后停止新一轮调度并等待处理函数退出。HTTP 服务的启动、错误处理和关闭见 [examples/web/main.go](examples/web/main.go)。
+- 每个调度器只调用一次 `Run`。它在启动时检查三张表的必需字段，缺失时直接返回错误，成功后阻塞轮询。用进程生命周期控制它，取消上下文后停止新一轮调度并等待处理函数退出。HTTP 服务的启动、错误处理和关闭见 [examples/web/main.go](examples/web/main.go)。
 
 ## 一次性任务和执行历史
 
@@ -79,7 +79,7 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 
 ```go
 id, err := s.Enqueue(ctx, "daily.check", "manual-20261220-01",
-    time.Now().Add(time.Minute), nil)
+    time.Time{}, nil)
 if err != nil {
     return err
 }
@@ -94,9 +94,9 @@ if err != nil {
 slog.Info("run", "status", run.Status, "attempts", len(attempts))
 ```
 
-- `Enqueue` 的零时间表示尽快执行。重复提交相同任务名和键会返回已有 ID。参数不同或显式时间不一致时返回 `ErrConflict`。参数最多 49,149 字节。
-- `EnqueueTx(ctx, tx, name, key, at, payload)` 在调用方事务内插入。任意错误都要回滚事务，包括重复键。由调用方提交。此方法不会在事务外查询已有任务。
-- `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。`Attempts` 按尝试次数正序返回。
+- `Enqueue` 的零时间表示尽快执行。重复提交同一任务名、键和参数会返回已有 ID。零时间不会改变已有计划。指定未来执行时间时请在请求重试间复用原值。参数不同或显式时间按毫秒比较不一致时返回 `ErrConflict`。参数最多 49,149 字节。
+- `EnqueueTx(ctx, tx, name, key, at, payload)` 在调用方事务内插入。任意错误都要回滚事务，包括重复键。由调用方提交。此方法不会在事务外查询已有任务。参见[订单写入和到期处理](example_test.go)。
+- `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。`Attempts` 按尝试次数正序返回。运行状态为 `StatusPending`、`StatusRunning`、`StatusSucceeded` 或 `StatusFailed`。尝试记录另有 `StatusExpired`，表示租约过期且业务结果未知。
 - `Permanent(err)` 表示无需再试。普通错误、超时和处理函数内的 panic 均受尝试上限约束。
 - 人工补跑用新的业务键创建一条新运行。保留原运行和每次失败记录。重放前先确认下游结果，尤其是执行结果未知的过期任务。
 
@@ -114,6 +114,8 @@ slog.Info("run", "status", run.Status, "attempts", len(attempts))
 | `TimeZone` | UTC | 推荐明确指定 IANA 时区，例如 `Asia/Shanghai` |
 
 Cron 支持标准五段表达式和 `@every 10s` 等描述符。只允许整秒间隔。服务首次启动从下一个计划时间开始。全体停机后只补一期，采用最早遗漏的计划时间。同一周期任务在前一期结束前暂缓生成下一期。一次性任务各自独立。
+
+有夏令时的时区按当地时钟匹配。春季跳过的时间没有对应运行。秋季回拨时，同一个当地时间可能对应两个不同的执行时刻和运行 ID。每天只应生效一次的业务还需按当地日期去重。
 
 ## 验证
 

@@ -29,8 +29,8 @@ func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan str
 	in, args := filter(names, now)
 	// Separate scans let expired leases reach a terminal state even if this
 	// process's handler slots are all occupied.
-	for _, state := range []string{"running", "pending"} {
-		if state == "pending" && len(slots) == cap(slots) {
+	for _, state := range []string{StatusRunning, StatusPending} {
+		if state == StatusPending && len(slots) == cap(slots) {
 			break
 		}
 		read, cancel := s.operation(ctx)
@@ -49,7 +49,7 @@ func (s *Scheduler) dispatch(ctx context.Context, names []string, slots chan str
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if state == "running" {
+			if state == StatusRunning {
 				err := s.resolve(ctx, r, nil, true)
 				if err != nil && !errors.Is(err, errLost) {
 					s.report(ctx, "recover "+r.id, err)
@@ -137,16 +137,16 @@ type outcome struct {
 }
 
 func decide(r candidate, err error, expired bool, now int64) outcome {
-	o := outcome{run: "succeeded", attempt: "succeeded", finished: now}
+	o := outcome{run: StatusSucceeded, attempt: StatusSucceeded, finished: now}
 	if err == nil && !expired {
 		return o
 	}
-	o.run = "failed"
+	o.run = StatusFailed
 	if expired {
-		o.attempt = "expired"
+		o.attempt = StatusExpired
 		o.message = "lease expired before completion"
 	} else {
-		o.attempt = "failed"
+		o.attempt = StatusFailed
 		o.message = clean(err.Error())
 		if o.message == "" {
 			o.message = "handler failed"
@@ -154,7 +154,7 @@ func decide(r candidate, err error, expired bool, now int64) outcome {
 	}
 	var permanentError permanent
 	if r.attempt < r.maxAttempts && !errors.As(err, &permanentError) {
-		o.run = "pending"
+		o.run = StatusPending
 		o.available = now + r.retryMS
 		o.finished = 0
 	}
