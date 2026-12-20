@@ -84,7 +84,25 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 - 显式传入的 `Request.At` 是绝对时间。要从现在起延迟 30 分钟，可先调用 `now, err := s.Now(ctx)`，检查错误后传入 `now.Add(30 * time.Minute)`。在开始业务事务前读取，重试同一请求时复用原定时刻。参见[订单到期示例](example_test.go)。
 - 共享任务的实例须使用相同前缀。`ticklease.Config{TablePrefix: "orders"}` 会创建 `orders_tl_schedules`、`orders_tl_runs`、`orders_tl_attempts`，索引也带前缀。空值继续使用 `tl_*`。
 - 非空前缀需匹配 `^[a-z][a-z0-9_]{0,45}$`。使用 1 至 46 个字符，以小写英文字母开头，后续允许小写字母、数字和下划线。库自动添加分隔符。非法值在 `New` 时返回错误。
-- 从 v1.0.0 升级时，留空即可沿用原表、历史和运行 ID。设置新前缀会使用独立的表和运行 ID，需执行 `Migrate`，原数据不会自动搬迁。所有旧实例退出后，集群才会统一按数据库时钟调度。
+- 计划表包含 `schedule_version` 列。`Migrate` 负责新建缺失的表，不会改写已有表结构。
+
+## 滚动发布时修改计划
+
+`Job.ScheduleVersion` 按任务名独立递增，默认值是 1。修改 Cron 或时区时同时提高版本。比如把每天 08:00 的检查改到 09:00，注册时使用以下配置。
+
+```go
+job := ticklease.Job{
+    Name:            "daily.check",
+    Cron:            "0 9 * * *",
+    TimeZone:        "Asia/Shanghai",
+    ScheduleVersion: 2,
+    Handler:         checkDatabase,
+}
+```
+
+- 新版本启动成功后，已运行和重新启动的低版本副本都按数据库中的新计划调度。版本只控制时间规则，处理函数仍由领取任务的实例提供。
+- 同版本规则不同会返回 `ErrScheduleConflict`，这次启动中的所有计划变更一起回滚。重复发布相同规则不会重置下次执行时间。
+- 变更保留在途任务和已到期的一次补跑。要恢复 08:00，发布版本 3 并改回原表达式。只回退应用镜像不会降低计划版本。
 
 ## 一次性任务和执行历史
 
@@ -148,6 +166,7 @@ go test -race ./...
 
 驱动与示例各有独立的 Go 模块。未设置连接串时，相应数据库的测试会跳过。集成测试会创建表和随机名称的任务，保留执行历史供排查。
 
-**数据库兼容性。** [集成测试](integration/README.md) 覆盖 MySQL 8.0 至 8.4 和 PostgreSQL 15 至 19。GitHub Actions 在 Go 1.25.x 和当前稳定版上分别测试这 10 条版本线。测试会查询实际服务端版本，并在版本不符时失败。
+**数据库兼容性。** [集成测试](integration/README.md) 覆盖 MySQL 8.0 至 8.4 和 PostgreSQL 15 至 19。
+GitHub Actions 在 Go 1.25.x 和当前稳定版上分别测试这 10 条版本线。测试会查询实际服务端版本，并在版本不符时失败。
 
 更详细的时间线、状态转换、重复执行、事务边界、时钟要求和运维限制见 [DESIGN.md](DESIGN.md)。

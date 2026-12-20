@@ -15,7 +15,7 @@ import (
 func (s *Scheduler) Migrate(ctx context.Context) error {
 	tables := []struct{ name, columns, index string }{
 		{"tl_schedules", `name VARCHAR(120) PRIMARY KEY, spec VARCHAR(240) NOT NULL,
- zone_name VARCHAR(128) NOT NULL, next_ms BIGINT NOT NULL,
+ zone_name VARCHAR(128) NOT NULL, schedule_version BIGINT NOT NULL, next_ms BIGINT NOT NULL,
  active_run VARCHAR(64) NOT NULL`, "next_ms, name"},
 		{"tl_runs", `id VARCHAR(64) PRIMARY KEY, name VARCHAR(120) NOT NULL,
  scheduled_ms BIGINT NOT NULL, is_cron INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -63,7 +63,7 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 // Validate every referenced column without fetching data or migrating on startup.
 func (s *Scheduler) checkSchema(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, s.bind(`SELECT
- s.name,s.spec,s.zone_name,s.next_ms,s.active_run,
+ s.name,s.spec,s.zone_name,s.schedule_version,s.next_ms,s.active_run,
  r.id,r.name,r.scheduled_ms,r.is_cron,r.payload,r.status,r.available_ms,r.attempt,
  r.max_attempts,r.retry_ms,r.timeout_ms,r.worker_id,r.last_error,r.finished_ms,
  a.run_id,a.num,a.worker_id,a.status,a.error_text,a.started_ms,a.finished_ms
@@ -162,54 +162,92 @@ func (s *Scheduler) transact(parent context.Context, fn func(context.Context, *s
 	return tx.Commit()
 }
 
-func (s *Scheduler) ensureSchedule(ctx context.Context, d definition) error {
-	read := func() error {
-		var spec, zone string
-		err := s.db.QueryRowContext(ctx, s.bind("SELECT spec, zone_name FROM tl_schedules WHERE name=?"), d.Name).Scan(&spec, &zone)
-		if err == nil && (spec != d.Cron || zone != d.TimeZone) {
-			return fmt.Errorf("schedule conflict: stored %q in %s", spec, zone)
-		}
-		return err
+// ErrScheduleConflict means two deployments specified different schedules
+// for the same name and version. Increment ScheduleVersion to change the rule.
+var ErrScheduleConflict = errors.New("ticklease: schedule conflict")
+
+// Lock in name order. An inconsistent definition must not publish any part
+// of this deployment, including plans for newly registered jobs.
+func (s *Scheduler) syncSchedules(ctx context.Context, names []string) error {
+	if len(names) == 0 {
+		return nil
 	}
-	if err := read(); !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	now, err := s.Now(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	next := d.next(now)
-	if next.IsZero() {
-		return errors.New("no future occurrence")
-	}
-	_, err = s.db.ExecContext(ctx, s.bind("INSERT INTO tl_schedules (name,spec,zone_name,next_ms,active_run) VALUES (?,?,?,?,'')"), d.Name, d.Cron, d.TimeZone, next.UnixMilli())
-	if err != nil {
-		// A concurrent initializer may have won. Only accept an identical row.
-		if e := read(); !errors.Is(e, sql.ErrNoRows) {
-			return e
+	defer tx.Rollback()
+	for _, name := range names {
+		if err := s.ensureSchedule(ctx, tx, s.jobs[name]); err != nil {
+			return fmt.Errorf("ticklease: initialize %s: %w", name, err)
 		}
 	}
-	return err
+	return tx.Commit()
+}
+
+func (s *Scheduler) ensureSchedule(ctx context.Context, tx *sql.Tx, d definition) error {
+	// Version zero exists only inside the creating transaction. Insert before
+	// locking so concurrent first starts don't both lock a missing row.
+	init := `INSERT INTO tl_schedules (name,spec,zone_name,schedule_version,next_ms,active_run)
+ VALUES (?,?,?,0,0,'')`
+	if s.dialect == Postgres {
+		init += " ON CONFLICT (name) DO NOTHING"
+	} else {
+		init += " ON DUPLICATE KEY UPDATE name=name"
+	}
+	if _, err := tx.ExecContext(ctx, s.bind(init), d.Name, d.Cron, d.TimeZone); err != nil {
+		return err
+	}
+	var spec, zone string
+	var version, next int64
+	err := tx.QueryRowContext(ctx, s.bind(`SELECT spec,zone_name,schedule_version,next_ms
+ FROM tl_schedules WHERE name=? FOR UPDATE`), d.Name).Scan(&spec, &zone, &version, &next)
+	if err != nil {
+		return err
+	}
+	changed := spec != d.Cron || zone != d.TimeZone
+	if version == d.ScheduleVersion && changed {
+		return fmt.Errorf("%w at version %d: stored %q in %s, requested %q in %s", ErrScheduleConflict, version, spec, zone, d.Cron, d.TimeZone)
+	}
+	if version >= d.ScheduleVersion {
+		return nil
+	}
+	if version == 0 || changed {
+		// Take time after acquiring the lock. Preserve one overdue occurrence
+		// and any active run, including retries, through a schedule change.
+		var now int64
+		if err := tx.QueryRowContext(ctx, s.bind("SELECT @now_ms")).Scan(&now); err != nil {
+			return err
+		}
+		if version == 0 || next > now {
+			at := d.next(time.UnixMilli(now))
+			if at.IsZero() {
+				return errors.New("no future occurrence")
+			}
+			next = at.UnixMilli()
+		}
+	}
+	return exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`), d.Cron, d.TimeZone, d.ScheduleVersion, next, d.Name))
 }
 
 func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
 	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,next_ms,@now_ms FROM tl_schedules
+	rows, err := s.db.QueryContext(read, s.bind(`SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
  WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT 64`), args...)
 	if err != nil {
 		return err
 	}
 	type due struct {
-		name    string
-		at, now int64
+		name, spec, zone string
+		version, at, now int64
 	}
 	var list []due
 	defer rows.Close()
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.name, &d.at, &d.now); err != nil {
+		if err := rows.Scan(&d.name, &d.spec, &d.zone, &d.version, &d.at, &d.now); err != nil {
 			return err
 		}
 		list = append(list, d)
@@ -221,7 +259,17 @@ func (s *Scheduler) fireDue(ctx context.Context, names []string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Only the calendar follows the database. The handler and execution
+		// policy still come from this process's registration.
 		d := s.jobs[entry.name]
+		d.ScheduleVersion = entry.version
+		if d.Cron != entry.spec || d.TimeZone != entry.zone {
+			d.Cron, d.TimeZone = entry.spec, entry.zone
+			if err := d.parseSchedule(); err != nil {
+				s.report(ctx, "schedule "+entry.name, err)
+				continue
+			}
+		}
 		if err := s.fire(ctx, d, entry.at, time.UnixMilli(entry.now).UTC()); err != nil && !errors.Is(err, errLost) {
 			s.report(ctx, "fire "+entry.name, err)
 		}
@@ -238,8 +286,8 @@ func (s *Scheduler) fire(ctx context.Context, d definition, at int64, now time.T
 	id := s.runID("cron", d.Name, strconv.FormatInt(at, 10))
 	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET next_ms=?, active_run=?
- WHERE name=? AND spec=? AND zone_name=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`),
-			next.UnixMilli(), id, d.Name, d.Cron, d.TimeZone, at))
+ WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`),
+			next.UnixMilli(), id, d.Name, d.ScheduleVersion, at))
 		if err != nil {
 			return err
 		}

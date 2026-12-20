@@ -144,7 +144,7 @@ func downtime(t *testing.T, f fixture) {
 	conflict.Cron = "@every 2h"
 	short, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if err := f.node(t, "conflict", conflict).Run(short); err == nil || !strings.Contains(err.Error(), "schedule conflict") {
+	if err := f.node(t, "conflict", conflict).Run(short); !errors.Is(err, tl.ErrScheduleConflict) {
 		t.Fatalf("expected conflict, got %v", err)
 	}
 	// An outage spanning four instants. The next deadline remains on phase.
@@ -264,4 +264,41 @@ func gracefulShutdown(t *testing.T, f fixture) {
 	if calls.Load() != 2 || r.WorkerID != "other" {
 		t.Fatalf("unexpected claims: %d %+v", calls.Load(), r)
 	}
+}
+
+// A signal to a standalone worker must not cancel an in-flight handler.
+func standaloneDrain(t *testing.T, f fixture) {
+	ctx, signal := context.WithCancel(t.Context())
+	defer signal()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	s := f.node(t, "standalone", tl.Job{Name: f.name, MaxAttempts: 1, Handler: func(ctx context.Context, _ tl.Task) error {
+		close(started)
+		select {
+		case <-release:
+			return ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}})
+	id, err := s.Enqueue(ctx, tl.Request{Job: f.name, Key: "worker"})
+	check(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatal(err)
+	case <-time.After(4 * time.Second):
+		t.Fatal("worker did not start")
+	}
+	signal()
+	select {
+	case err := <-done:
+		t.Fatalf("did not drain: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	close(release)
+	check(t, <-done)
+	finished(t, s, id, "succeeded", "succeeded")
 }

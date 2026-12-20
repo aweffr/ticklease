@@ -31,6 +31,7 @@ func TestValidation(t *testing.T) {
 	for _, j := range []Job{
 		{Name: "foo"}, {Name: "bad name", Handler: noop},
 		{Name: "foo", Cron: "@every 0s", Handler: noop},
+		{Name: "foo", Cron: "@every 1h", ScheduleVersion: -1, Handler: noop},
 		{Name: "foo", Cron: "@every 1.1s", Handler: noop},
 		{Name: "foo", Cron: "1 2 30 2 *", Handler: noop},
 		{Name: "foo", Cron: "CRON_TZ=UTC", Handler: noop},

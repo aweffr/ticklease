@@ -46,12 +46,13 @@ type Config struct {
 // the initial claim and defaults to three. RetryDelay defaults to one second.
 // Timeout limits each attempt separately and defaults to five minutes.
 type Job struct {
-	Name        string // Unique across jobs sharing a database.
-	Cron        string // Five fields or a descriptor. Leave empty for one-shot jobs.
-	TimeZone    string // IANA time zone, defaults to UTC.
-	MaxAttempts int    // Includes crashed claims. Set to 1 to disable retries.
-	RetryDelay  time.Duration
-	Timeout     time.Duration
+	Name            string // Unique across jobs sharing a database.
+	Cron            string // Five fields or a descriptor. Leave empty for one-shot jobs.
+	TimeZone        string // IANA time zone, defaults to UTC.
+	ScheduleVersion int64  // Defaults to 1. Increase to change Cron or TimeZone, including rollback.
+	MaxAttempts     int    // Includes crashed claims. Set to 1 to disable retries.
+	RetryDelay      time.Duration
+	Timeout         time.Duration
 	// Handler must honor cancellation. Return nil on success, Permanent(err)
 	// to stop, or any other error to retry within the remaining budget.
 	Handler func(context.Context, Task) error
@@ -129,7 +130,7 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 
 // Register adds a handler locally. Names are lowercase ASCII and unique.
 // Use a five-field cron or a descriptor such as @every 30s. TimeZone defaults
-// to UTC. The same name must have the same cron and time zone across replicas.
+// to UTC. Replicas with older versions follow the newest stored schedule.
 func (s *Scheduler) Register(j Job) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,17 +163,19 @@ func (s *Scheduler) Register(j Job) error {
 	case j.RetryDelay < time.Millisecond:
 		return fmt.Errorf("ticklease: RetryDelay for %q must be at least 1ms", j.Name)
 	}
+	if j.ScheduleVersion < 0 {
+		return errors.New("ticklease: ScheduleVersion cannot be negative")
+	}
+	if j.ScheduleVersion == 0 {
+		j.ScheduleVersion = 1
+	}
 	if j.TimeZone == "" {
 		j.TimeZone = "UTC"
 	}
 	if j.TimeZone == "Local" || len(j.TimeZone) > 128 {
 		return errors.New("ticklease: use an explicit IANA time zone")
 	}
-	loc, err := time.LoadLocation(j.TimeZone)
-	if err != nil {
-		return fmt.Errorf("ticklease: time zone: %w", err)
-	}
-	d := definition{Job: j, zone: loc}
+	d := definition{Job: j}
 	if j.Cron != "" {
 		// All replicas must use the explicit job time zone.
 		if clean(j.Cron) != j.Cron || strings.Contains(j.Cron, "TZ=") || len(j.Cron) > 240 || strings.TrimSpace(j.Cron) != j.Cron {
@@ -184,17 +187,31 @@ func (s *Scheduler) Register(j Job) error {
 				return errors.New("ticklease: @every needs positive whole seconds")
 			}
 		}
-		d.plan, err = cron.ParseStandard(j.Cron)
-		if err != nil {
-			return fmt.Errorf("ticklease: cron for %q: %w", j.Name, err)
-		}
-		// Validate calendar feasibility offline. Only Run chooses the real
-		// first occurrence, from the database clock and the job's time zone.
-		if d.plan.Next(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
-			return fmt.Errorf("ticklease: cron for %q has no next occurrence", j.Name)
-		}
+	}
+	if err := d.parseSchedule(); err != nil {
+		return err
 	}
 	s.jobs[j.Name] = d
+	return nil
+}
+
+func (d *definition) parseSchedule() error {
+	loc, err := time.LoadLocation(d.TimeZone)
+	if err != nil {
+		return fmt.Errorf("ticklease: time zone: %w", err)
+	}
+	d.zone = loc
+	if d.Cron != "" {
+		d.plan, err = cron.ParseStandard(d.Cron)
+		if err != nil {
+			return fmt.Errorf("ticklease: cron for %q: %w", d.Name, err)
+		}
+		// Validate calendar feasibility offline. Startup chooses the real
+		// first occurrence, from the database clock and the job's time zone.
+		if d.plan.Next(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
+			return fmt.Errorf("ticklease: cron for %q has no next occurrence", d.Name)
+		}
+	}
 	return nil
 }
 
@@ -281,14 +298,14 @@ func (s *Scheduler) initialize(ctx context.Context) ([]string, []string, error) 
 	for name, d := range s.jobs {
 		names = append(names, name)
 		if d.plan != nil {
-			if err := s.ensureSchedule(ctx, d); err != nil {
-				return nil, nil, fmt.Errorf("ticklease: initialize %s: %w", name, err)
-			}
 			periodic = append(periodic, name)
 		}
 	}
 	slices.Sort(names)
 	slices.Sort(periodic)
+	if err := s.syncSchedules(ctx, periodic); err != nil {
+		return nil, nil, err
+	}
 	return names, periodic, ctx.Err()
 }
 

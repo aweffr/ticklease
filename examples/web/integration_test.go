@@ -82,7 +82,7 @@ func TestWeb(t *testing.T) {
 					if i == 0 && !errors.As(err, &bind) {
 						t.Fatalf("expected listen failure, got %v", err)
 					}
-					if i == 1 && (err == nil || !strings.Contains(err.Error(), "schedule conflict")) {
+					if i == 1 && !errors.Is(err, tl.ErrScheduleConflict) {
 						t.Fatalf("expected conflict before listen, got %v", err)
 					}
 					must(t, s.Shutdown(t.Context()))
