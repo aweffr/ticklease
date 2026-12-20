@@ -31,7 +31,7 @@ func compileCalendar(name string, r rule) (calendar, error) {
 	}
 	if r.spec != "" {
 		// All replicas must use the explicit job time zone.
-		if clean(r.spec) != r.spec || strings.Contains(r.spec, "TZ=") || len(r.spec) > 240 || strings.TrimSpace(r.spec) != r.spec {
+		if !validText(r.spec) || strings.Contains(r.spec, "TZ=") || len(r.spec) > 240 || strings.TrimSpace(r.spec) != r.spec {
 			return calendar{}, errors.New("ticklease: invalid cron, specify TimeZone separately")
 		}
 		if v, ok := strings.CutPrefix(r.spec, "@every "); ok {

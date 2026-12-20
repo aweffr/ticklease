@@ -28,11 +28,11 @@ func TestHandlerErrorBoundary(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", Permanent(errors.New("invalid"))), "failed"},
 	} {
 		got := invoke(t.Context(), func(context.Context, Task) error { return tc.err }, Task{})
-		o := decide(candidate{attempt: 1, runPolicy: runPolicy{maxAttempts: 2}}, got, false, 100)
-		if o.run != tc.want || o.message == "" {
+		o := (candidate{attempt: 1, runPolicy: runPolicy{maxAttempts: 2}}).outcome(got, 100)
+		if got.status != StatusFailed || o.status != tc.want || got.message == "" {
 			t.Fatalf("unexpected outcome: %+v", o)
 		}
-		if tc.want == "pending" && !strings.HasPrefix(o.message, "handler panic:") {
+		if tc.want == "pending" && !strings.HasPrefix(got.message, "handler panic:") {
 			t.Fatalf("panic was not recorded: %v", got)
 		}
 	}

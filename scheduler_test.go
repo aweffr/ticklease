@@ -92,22 +92,20 @@ func TestBudget(t *testing.T) {
 		for n := 1; n <= max; n++ {
 			r := candidate{attempt: n, runPolicy: runPolicy{maxAttempts: max, retryMS: 50}}
 			e := errors.New("temporary")
-			for _, expired := range []bool{true, false} {
-				o := decide(r, e, expired, 100)
-				if expired != (o.attempt == "expired") {
-					t.Fatalf("%+v", o)
-				}
-				if n < max && (o.run != "pending" || o.available != 150 || o.finished != 0) {
+			for _, result := range []attemptResult{handlerResult(e), {status: StatusExpired}} {
+				o := r.outcome(result, 100)
+				if n < max && (o.status != "pending" || o.available != 150 || o.finished != 0) {
 					t.Fatal(o)
 				}
-				if n == max && (o.run != "failed" || o.finished != 100) {
+				if n == max && (o.status != "failed" || o.finished != 100) {
 					t.Fatal(o)
 				}
 			}
-			if o := decide(r, fmt.Errorf("wrapped: %w", Permanent(e)), false, 100); o.run != "failed" {
+			terminal := handlerResult(fmt.Errorf("wrapped: %w", Permanent(e)))
+			if o := r.outcome(terminal, 100); o.status != "failed" {
 				t.Fatal(o)
 			}
-			if o := decide(r, nil, false, 100); o.run != "succeeded" || o.finished != 100 {
+			if o := r.outcome(handlerResult(nil), 100); o.status != "succeeded" || o.finished != 100 {
 				t.Fatal(o)
 			}
 		}
@@ -125,7 +123,7 @@ func TestPortableSQLAndErrors(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	got := clean("\x00\xff" + strings.Repeat("中", 2000))
+	got := handlerResult(errors.New("\x00\xff" + strings.Repeat("中", 2000))).message
 	if !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > 4096 {
 		t.Fatal("invalid error text")
 	}

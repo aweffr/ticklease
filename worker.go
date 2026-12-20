@@ -4,30 +4,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
-func invoke(ctx context.Context, fn func(context.Context, Task) error, t Task) (err error) {
+// Permanent marks an error as terminal even if more attempts are available.
+// Passing nil returns nil.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanent{err}
+}
+
+type permanent struct{ error }
+
+func (e permanent) Unwrap() error { return e.error }
+
+func handlerResult(err error) attemptResult {
+	if err == nil {
+		return attemptResult{status: StatusSucceeded}
+	}
+	msg := err.Error()
+	if len(msg) > 4096 {
+		msg = msg[:4096]
+	}
+	msg = strings.ToValidUTF8(strings.ReplaceAll(msg, "\x00", "?"), "?")
+	if msg == "" {
+		msg = "handler failed"
+	}
+	var terminal permanent
+	return attemptResult{status: StatusFailed, message: msg, permanent: errors.As(err, &terminal)}
+}
+
+func invoke(ctx context.Context, fn func(context.Context, Task) error, t Task) (result attemptResult) {
 	defer func() {
 		if v := recover(); v != nil {
-			err = errors.New(clean(fmt.Sprintf("handler panic: %v", v)))
+			result = handlerResult(fmt.Errorf("handler panic: %v", v))
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return err
+		return handlerResult(err)
 	}
 	// Error, As and Unwrap are user code too. Snapshot the error inside the
 	// recovery boundary before passing it to the store or the logger.
-	result := fn(ctx, t)
-	if result == nil {
-		return nil
-	}
-	summary := errors.New(clean(result.Error()))
-	var terminal permanent
-	if errors.As(result, &terminal) {
-		return Permanent(summary)
-	}
-	return summary
+	return handlerResult(fn(ctx, t))
 }
 
 // Start measuring before the database statement. Round down by another
@@ -82,11 +103,12 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	defer stop(nil)
 	done := make(chan struct{})
 	go func() { defer close(done); s.heartbeat(taskCtx, c, stop) }()
-	result := invoke(taskCtx, s.jobs[c.name].handler, c.task)
+	task := Task{RunID: c.id, Name: c.name, Attempt: c.attempt, ScheduledAt: time.UnixMilli(c.at).UTC(), Payload: c.payload}
+	result := invoke(taskCtx, s.jobs[c.name].handler, task)
 	// Don't turn an acknowledged success into a failure just because the
 	// process received a shutdown signal immediately after the effect.
-	if time.Until(deadline) <= 0 && result == nil {
-		result = context.DeadlineExceeded
+	if time.Until(deadline) <= 0 && result.status == StatusSucceeded {
+		result = handlerResult(context.DeadlineExceeded)
 	}
 	stop(nil)
 	<-done
@@ -95,10 +117,10 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	}
 	// Give an interrupted claim a bounded chance to persist failure on shutdown.
 	write := context.WithoutCancel(parent) // resolve applies its own transaction timeout.
-	err := s.resolve(write, c.candidate, result, false)
+	err := s.resolve(write, c.candidate, result)
 	if err != nil {
 		s.cfg.Logger.WarnContext(write, "ticklease: result not committed", "run", c.id, "attempt", c.attempt, "error", err)
-	} else if result != nil {
-		s.cfg.Logger.WarnContext(write, "ticklease: attempt failed", "run", c.id, "attempt", c.attempt, "error", clean(result.Error()))
+	} else if result.status == StatusFailed {
+		s.cfg.Logger.WarnContext(write, "ticklease: attempt failed", "run", c.id, "attempt", c.attempt, "error", result.message)
 	}
 }

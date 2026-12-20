@@ -12,8 +12,10 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Dialect selects the schema and bind parameter syntax.
@@ -94,6 +96,10 @@ type Scheduler struct {
 var prefixRE = regexp.MustCompile("^[a-z][a-z0-9_]{0,45}$")
 var nameRE = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,119}$")
 
+func validText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
 // New validates configuration without contacting the database.
 func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 	if db == nil {
@@ -126,7 +132,7 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 		return nil, errors.New("ticklease: Lease must be at least 300ms")
 	case cfg.Concurrency < 1 || cfg.Concurrency > 1024:
 		return nil, errors.New("ticklease: Concurrency must be 1..1024")
-	case len(cfg.WorkerID) > 128 || clean(cfg.WorkerID) != cfg.WorkerID:
+	case len(cfg.WorkerID) > 128 || !validText(cfg.WorkerID):
 		return nil, errors.New("ticklease: WorkerID must be valid UTF-8 without NUL, up to 128 bytes")
 	}
 	return &Scheduler{
@@ -183,19 +189,6 @@ func (s *Scheduler) Register(j Job) error {
 	}
 	return nil
 }
-
-// Permanent marks an error as terminal even if more attempts are available.
-// Passing nil returns nil.
-func Permanent(err error) error {
-	if err == nil {
-		return nil
-	}
-	return permanent{err}
-}
-
-type permanent struct{ error }
-
-func (e permanent) Unwrap() error { return e.error }
 
 // Start validates the schema and initializes schedules before returning.
 // ctx limits startup only. On success the caller must call Shutdown.

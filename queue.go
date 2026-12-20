@@ -112,12 +112,12 @@ func (s session) insert(ctx context.Context, r pendingRun) (sql.Result, error) {
 	}
 	query := `INSERT INTO tl_runs
  (id,name,scheduled_ms,is_cron,payload,status,available_ms,attempt,max_attempts,retry_ms,timeout_ms,worker_id,last_error,finished_ms)
- VALUES (?,?,COALESCE(?,@now_ms),?,?,'pending',COALESCE(?,@now_ms),0,?,?,?,'','',0)`
+ VALUES (?,?,COALESCE(?,@now_ms),?,?,?,COALESCE(?,@now_ms),0,?,?,?,'','',0)`
 	if r.source == oneShot {
 		query += s.keepExisting("id")
 	}
 	return s.exec(ctx, query,
-		r.id, r.name, ms, r.source, r.payload, ms, r.maxAttempts, r.retryMS, r.timeoutMS)
+		r.id, r.name, ms, r.source, r.payload, StatusPending, ms, r.maxAttempts, r.retryMS, r.timeoutMS)
 }
 
 func (db store) enqueue(ctx context.Context, tx *sql.Tx, r pendingRun) (string, error) {

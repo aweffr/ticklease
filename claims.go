@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -20,8 +19,8 @@ type candidate struct {
 
 type claim struct {
 	candidate
-	task  Task
-	until time.Time // local monotonic safety deadline, never stored or compared to database timestamps
+	payload []byte
+	until   time.Time // local monotonic safety deadline, never stored or compared to database timestamps
 }
 
 const batchSize = 64
@@ -45,11 +44,12 @@ func (s *Scheduler) recoverExpired(ctx context.Context, names []string) error {
 	if err != nil {
 		return err
 	}
+	expired := attemptResult{status: StatusExpired, message: "lease expired before completion"}
 	for _, r := range list {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := s.resolve(ctx, r, nil, true); err != nil && !errors.Is(err, errLost) {
+		if err := s.resolve(ctx, r, expired); err != nil && !errors.Is(err, errLost) {
 			s.report(ctx, "recover "+r.id, err)
 		}
 	}
@@ -100,13 +100,12 @@ func candidates(rows *sql.Rows) ([]candidate, error) {
 func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
 	c := claim{candidate: r}
 	c.attempt++
-	c.task = Task{RunID: r.id, Name: r.name, Attempt: c.attempt, ScheduledAt: time.UnixMilli(r.at).UTC()}
 	err := s.candidateTx(ctx, func(ctx context.Context, tx transaction) error {
 		c.until = s.leaseDeadline()
 		err := tx.updateOne(ctx, `UPDATE tl_runs
- SET status='running',attempt=attempt+1,available_ms=@now_ms+?,worker_id=?
- WHERE id=? AND status='pending' AND attempt=? AND attempt<max_attempts AND available_ms<=@now_ms`,
-			s.cfg.Lease.Milliseconds(), s.cfg.WorkerID, r.id, r.attempt)
+ SET status=?,attempt=attempt+1,available_ms=@now_ms+?,worker_id=?
+ WHERE id=? AND status=? AND attempt=? AND attempt<max_attempts AND available_ms<=@now_ms`,
+			StatusRunning, s.cfg.Lease.Milliseconds(), s.cfg.WorkerID, r.id, StatusPending, r.attempt)
 		if err != nil {
 			return err
 		}
@@ -115,12 +114,13 @@ func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
 		if err := tx.row(ctx, "SELECT payload,available_ms FROM tl_runs WHERE id=?", r.id).Scan(&payload, &expiry); err != nil {
 			return err
 		}
-		c.task.Payload, err = base64.StdEncoding.DecodeString(payload)
+		c.payload, err = base64.StdEncoding.DecodeString(payload)
 		if err != nil {
 			return err
 		}
 		_, err = tx.exec(ctx, `INSERT INTO tl_attempts
- (run_id,num,worker_id,status,error_text,started_ms,finished_ms) VALUES (?,?,?,'running','',?,0)`, r.id, c.attempt, s.cfg.WorkerID, expiry-s.cfg.Lease.Milliseconds())
+ (run_id,num,worker_id,status,error_text,started_ms,finished_ms) VALUES (?,?,?,?,'',?,0)`,
+			r.id, c.attempt, s.cfg.WorkerID, StatusRunning, expiry-s.cfg.Lease.Milliseconds())
 		return err
 	})
 	return c, err
@@ -131,7 +131,7 @@ func (s *Scheduler) acquire(ctx context.Context, r candidate) (claim, error) {
 func (tx transaction) lockClaim(ctx context.Context, r candidate) error {
 	var one int
 	err := tx.row(ctx, `SELECT 1 FROM tl_runs
- WHERE id=? AND status='running' AND attempt=? FOR UPDATE`, r.id, r.attempt).Scan(&one)
+ WHERE id=? AND status=? AND attempt=? FOR UPDATE`, r.id, StatusRunning, r.attempt).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errLost
 	}
@@ -149,54 +149,39 @@ func (s *Scheduler) renew(ctx context.Context, c claim) (time.Time, error) {
 		next = s.leaseDeadline()
 		lease := s.cfg.Lease.Milliseconds()
 		return tx.updateOne(ctx, `UPDATE tl_runs SET available_ms=@now_ms+?
- WHERE id=? AND attempt=? AND status='running' AND worker_id=?
+ WHERE id=? AND attempt=? AND status=? AND worker_id=?
  AND available_ms>@now_ms AND available_ms<@now_ms+?`,
-			lease, c.id, c.attempt, s.cfg.WorkerID, lease)
+			lease, c.id, c.attempt, StatusRunning, s.cfg.WorkerID, lease)
 	})
 	return next, err
 }
 
-func clean(msg string) string {
-	if len(msg) > 4096 {
-		msg = msg[:4096]
-	}
-	return strings.ToValidUTF8(strings.ReplaceAll(msg, "\x00", "?"), "?")
+// Only the result of one attempt crosses from the handler or lease
+// recovery into persistence. The run may still have attempts left.
+type attemptResult struct {
+	status, message string
+	permanent       bool
 }
 
 type outcome struct {
-	run, attempt, message string
-	available, finished   int64
+	status              string
+	available, finished int64
 }
 
-func decide(r candidate, err error, expired bool, now int64) outcome {
-	o := outcome{run: StatusSucceeded, attempt: StatusSucceeded, finished: now}
-	if err == nil && !expired {
-		return o
+func (r candidate) outcome(result attemptResult, now int64) outcome {
+	if result.status == StatusSucceeded {
+		return outcome{status: StatusSucceeded, finished: now}
 	}
-	o.run = StatusFailed
-	if expired {
-		o.attempt = StatusExpired
-		o.message = "lease expired before completion"
-	} else {
-		o.attempt = StatusFailed
-		o.message = clean(err.Error())
-		if o.message == "" {
-			o.message = "handler failed"
-		}
+	if !result.permanent && r.attempt < r.maxAttempts {
+		return outcome{status: StatusPending, available: now + r.retryMS}
 	}
-	var permanentError permanent
-	if r.attempt < r.maxAttempts && !errors.As(err, &permanentError) {
-		o.run = StatusPending
-		o.available = now + r.retryMS
-		o.finished = 0
-	}
-	return o
+	return outcome{status: StatusFailed, finished: now}
 }
 
 // resolve linearizes heartbeat vs recovery and late completion vs takeover.
 // The run counter is never reset. It fences a stale worker even if two
 // processes happen to use the same WorkerID.
-func (s *Scheduler) resolve(ctx context.Context, r candidate, result error, expired bool) error {
+func (s *Scheduler) resolve(ctx context.Context, r candidate, result attemptResult) error {
 	return s.candidateTx(ctx, func(ctx context.Context, tx transaction) error {
 		if err := tx.lockClaim(ctx, r); err != nil {
 			return err
@@ -205,22 +190,22 @@ func (s *Scheduler) resolve(ctx context.Context, r candidate, result error, expi
 		if err != nil {
 			return err
 		}
-		o := decide(r, result, expired, now)
+		o := r.outcome(result, now)
 		guard := " AND available_ms>@now_ms AND worker_id=?"
-		args := []any{o.run, o.available, o.finished, o.message, r.id, r.attempt}
-		if expired {
+		args := []any{o.status, o.available, o.finished, result.message, r.id, StatusRunning, r.attempt}
+		if result.status == StatusExpired {
 			guard = " AND available_ms<=@now_ms"
 		} else {
 			args = append(args, s.cfg.WorkerID)
 		}
 		err = tx.updateOne(ctx, `UPDATE tl_runs
  SET status=?,available_ms=?,finished_ms=?,last_error=?
- WHERE id=? AND status='running' AND attempt=?`+guard, args...)
+ WHERE id=? AND status=? AND attempt=?`+guard, args...)
 		if err != nil {
 			return err
 		}
 		err = tx.updateOne(ctx, `UPDATE tl_attempts SET status=?,error_text=?,finished_ms=?
- WHERE run_id=? AND num=? AND status='running'`, o.attempt, o.message, now, r.id, r.attempt)
+ WHERE run_id=? AND num=? AND status=?`, result.status, result.message, now, r.id, r.attempt, StatusRunning)
 		if err != nil {
 			return fmt.Errorf("ticklease: missing attempt for %s/%d: %v", r.id, r.attempt, err)
 		}
