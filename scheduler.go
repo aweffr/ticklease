@@ -37,6 +37,9 @@ type Config struct {
 	Concurrency  int           // Maximum concurrent handlers per process (1..1024).
 	WorkerID     string        // Optional diagnostic ID, up to 128 UTF-8 bytes.
 	Logger       *slog.Logger
+	// TablePrefix "orders" selects orders_tl_* tables and indexes. Empty uses
+	// tl_*. Use 1..46 lowercase ASCII letters, digits or _, starting with a letter.
+	TablePrefix string
 }
 
 // Job defines one registered handler. Cron is optional. MaxAttempts includes
@@ -80,6 +83,8 @@ type Scheduler struct {
 	jobs    map[string]definition
 }
 
+// PostgreSQL's longest explicit index name is <prefix>_tl_schedules_due (63 bytes).
+var prefixRE = regexp.MustCompile("^[a-z][a-z0-9_]{0,45}$")
 var nameRE = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,119}$")
 
 // New validates configuration without contacting the database.
@@ -106,6 +111,8 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 		cfg.WorkerID = rand.Text()
 	}
 	switch {
+	case cfg.TablePrefix != "" && !prefixRE.MatchString(cfg.TablePrefix):
+		return nil, fmt.Errorf("ticklease: TablePrefix must be empty or match %s", prefixRE)
 	case cfg.PollInterval < time.Millisecond:
 		return nil, errors.New("ticklease: PollInterval must be at least 1ms")
 	case cfg.Lease < 300*time.Millisecond:
@@ -199,7 +206,12 @@ func (d definition) advance(at int64, now time.Time) time.Time {
 	return d.next(now)
 }
 
-func runID(kind, name, key string) string {
+// Keep existing IDs for the default tables. Distinct namespaces must not
+// collide when their handlers use RunID to deduplicate at a shared service.
+func (s *Scheduler) runID(kind, name, key string) string {
+	if s.cfg.TablePrefix != "" {
+		kind = "ns\x00" + s.cfg.TablePrefix + "\x00" + kind
+	}
 	sum := sha256.Sum256([]byte(kind + "\x00" + name + "\x00" + key))
 	return hex.EncodeToString(sum[:])
 }

@@ -45,13 +45,13 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 		} else {
 			ddl += ")"
 		}
-		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+		if _, err := s.db.ExecContext(ctx, s.bind(ddl)); err != nil {
 			return fmt.Errorf("ticklease: create %s: %w", t.name, err)
 		}
 		if s.dialect == Postgres {
 			for _, idx := range indexes {
 				k := strings.IndexByte(idx, ' ')
-				if _, err := s.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS "+idx[:k]+" ON "+t.name+idx[k:]); err != nil {
+				if _, err := s.db.ExecContext(ctx, s.bind("CREATE INDEX IF NOT EXISTS "+idx[:k]+" ON "+t.name+idx[k:])); err != nil {
 					return err
 				}
 			}
@@ -62,12 +62,12 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 
 // Validate every referenced column without fetching data or migrating on startup.
 func (s *Scheduler) checkSchema(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT
+	rows, err := s.db.QueryContext(ctx, s.bind(`SELECT
  s.name,s.spec,s.zone_name,s.next_ms,s.active_run,
  r.id,r.name,r.scheduled_ms,r.is_cron,r.payload,r.status,r.available_ms,r.attempt,
  r.max_attempts,r.retry_ms,r.timeout_ms,r.worker_id,r.last_error,r.finished_ms,
  a.run_id,a.num,a.worker_id,a.status,a.error_text,a.started_ms,a.finished_ms
- FROM tl_schedules s CROSS JOIN tl_runs r CROSS JOIN tl_attempts a WHERE 1=0`)
+ FROM tl_schedules s CROSS JOIN tl_runs r CROSS JOIN tl_attempts a WHERE 1=0`))
 	if err != nil {
 		return err
 	}
@@ -76,6 +76,11 @@ func (s *Scheduler) checkSchema(ctx context.Context) error {
 
 // Only internal SQL templates pass through bind. None contain quoted '?'.
 func (s *Scheduler) bind(q string) string {
+	// tl_ is reserved for our table and index identifiers in these templates.
+	// New validates the prefix before any SQL can be built.
+	if s.cfg.TablePrefix != "" {
+		q = strings.ReplaceAll(q, "tl_", s.cfg.TablePrefix+"_tl_")
+	}
 	if s.dialect == MySQL {
 		return q
 	}
@@ -208,7 +213,7 @@ func (s *Scheduler) fire(ctx context.Context, d definition, at int64, now time.T
 	if next.IsZero() || next.UnixMilli() <= at {
 		return errors.New("no later occurrence")
 	}
-	id := runID("cron", d.Name, strconv.FormatInt(at, 10))
+	id := s.runID("cron", d.Name, strconv.FormatInt(at, 10))
 	return s.transact(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		err := exactlyOne(tx.ExecContext(ctx, s.bind(`UPDATE tl_schedules SET next_ms=?, active_run=?
  WHERE name=? AND spec=? AND zone_name=? AND next_ms=? AND active_run=''`),

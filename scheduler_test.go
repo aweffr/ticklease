@@ -128,7 +128,44 @@ func TestPortableSQLAndErrors(t *testing.T) {
 	if !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > 4096 {
 		t.Fatal("invalid error text")
 	}
-	if runID("once", "a", "42") == runID("cron", "a", "42") {
+	s, _ := New(new(sql.DB), MySQL, Config{})
+	if s.runID("once", "a", "42") == s.runID("cron", "a", "42") {
 		t.Fatal("key spaces overlap")
+	}
+}
+
+func TestTablePrefix(t *testing.T) {
+	for _, dialect := range []Dialect{MySQL, Postgres} {
+		for _, bad := range []string{"9abc", "_a", "A", "a-b", "a.b", "a ", "账单", "a\x00", "a\n", "a;DROP TABLE tl_runs", "a'--", strings.Repeat("a", 47)} {
+			if _, err := New(new(sql.DB), dialect, Config{TablePrefix: bad}); err == nil || !strings.Contains(err.Error(), "TablePrefix") {
+				t.Errorf("%s accepted %q or returned the wrong error: %v", dialect, bad, err)
+			}
+		}
+		for _, prefix := range []string{"", "a", "tenant_02", "tl_a", strings.Repeat("a", 46)} {
+			s, err := New(new(sql.DB), dialect, Config{TablePrefix: prefix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := "tl_"
+			if prefix != "" {
+				base = prefix + "_tl_"
+			}
+			got := s.bind("CREATE INDEX tl_schedules_due ON tl_schedules (next_ms, name)")
+			if got != "CREATE INDEX "+base+"schedules_due ON "+base+"schedules (next_ms, name)" {
+				t.Fatal(got)
+			}
+			const original = "efe70e677cf1cb89a70d19280eac12d0c3698490f959a3b0978740c6dded732a"
+			if (s.runID("once", "a", "42") == original) != (prefix == "") {
+				t.Fatal("unexpected run ID namespace", prefix)
+			}
+		}
+	}
+}
+
+func TestRunIDNamespaceWithBinaryKey(t *testing.T) {
+	base, _ := New(new(sql.DB), MySQL, Config{})
+	tenant, _ := New(new(sql.DB), MySQL, Config{TablePrefix: "once"})
+	if base.runID("once", "once", "x\x00y") == tenant.runID("once", "x", "y") {
+		t.Fatal("a binary key impersonated another namespace")
 	}
 }

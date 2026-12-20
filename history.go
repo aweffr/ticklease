@@ -45,7 +45,7 @@ func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, name, key string, a
 	case len(payload) > 49149:
 		return "", errors.New("ticklease: payload exceeds 49149 bytes")
 	}
-	id := runID("once", name, key)
+	id := s.runID("once", name, key)
 	data := base64.StdEncoding.EncodeToString(payload)
 	ms := at.UnixMilli()
 	if at.IsZero() {

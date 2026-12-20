@@ -73,6 +73,7 @@ func TestDatabases(t *testing.T) {
 			run("cron", cron)
 			run("failure_policy", retries)
 			run("transaction", transactional)
+			run("table_prefix", tablePrefix)
 			run("downtime_and_overlap", downtime)
 			run("shutdown_success", shutdownSuccess)
 			run("timeout", timeout)
