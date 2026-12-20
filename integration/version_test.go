@@ -2,8 +2,10 @@ package integration_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -176,5 +178,61 @@ func rollingSchedule(t *testing.T, f fixture) {
 	check(t, err)
 	if len(runs) != 2 {
 		t.Fatalf("expected two runs: %+v", runs)
+	}
+}
+
+// Hold the upgrade uncommitted while a running replica reads the old
+// calendar. Both versions have the same overdue next_ms, so the version
+// check on the conditional UPDATE is what rejects the stale calculation.
+func staleCalendar(t *testing.T, f fixture) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	pool, err := sql.Open(f.driver, os.Getenv(f.env))
+	check(t, err)
+	pool.SetMaxOpenConns(1)
+	t.Cleanup(func() { pool.Close() })
+	local := f
+	local.db = pool
+	old := local.node(t, "old", tl.Job{Name: f.name, Cron: "@every 1h", Handler: func(context.Context, tl.Task) error { return nil }})
+	start(t, old)
+	// Pause polling so the next scan sees a committed overdue cursor and
+	// an uncommitted rule change at the same time.
+	conn, err := pool.Conn(ctx)
+	check(t, err)
+	defer conn.Close()
+	missed := f.now(t).Truncate(time.Second).Add(-10 * time.Minute)
+	f.setNext(t, missed)
+	tx, err := f.db.BeginTx(ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	q := "UPDATE tl_schedules SET schedule_version=2,spec='@every 2h' WHERE name=?"
+	if f.dialect == tl.Postgres {
+		q = strings.Replace(q, "?", "$1", 1)
+	}
+	_, err = tx.ExecContext(ctx, q, f.name)
+	check(t, err)
+	check(t, conn.Close())
+	// A blocked fire holds the only connection across multiple poll periods.
+	for {
+		if ctx.Err() != nil {
+			t.Fatal("old replica did not attempt to advance the cursor")
+		}
+		if pool.Stats().InUse == 1 {
+			time.Sleep(50 * time.Millisecond)
+			if pool.Stats().InUse == 1 {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	check(t, tx.Commit())
+	eventually(t, func() bool { return f.schedule(t).next != missed.UnixMilli() })
+	if got := f.schedule(t); got.next != missed.Add(2*time.Hour).UnixMilli() {
+		t.Fatal("stale calculation overwrote new interval", got)
+	}
+	runs, err := old.Runs(ctx, f.name, 5)
+	check(t, err)
+	if len(runs) != 1 || !runs[0].ScheduledAt.Equal(missed) {
+		t.Fatal("expected one catch-up run", runs)
 	}
 }

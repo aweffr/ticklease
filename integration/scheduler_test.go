@@ -73,6 +73,7 @@ func TestDatabases(t *testing.T) {
 			run("cron", cron)
 			run("schedule_versions", versionedSchedule)
 			run("rolling_schedule", rollingSchedule)
+			run("stale_calendar", staleCalendar)
 			run("failure_policy", retries)
 			run("transaction", transactional)
 			run("enqueue_replay", enqueueReplay)

@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
+
 	"os"
 	"strings"
 	"sync/atomic"
@@ -57,7 +57,7 @@ func TestWeb(t *testing.T) {
 			must(t, s.Migrate(t.Context()))
 			defer db.Exec(fmt.Sprintf("DROP TABLE %[1]s_tl_attempts, %[1]s_tl_runs, %[1]s_tl_schedules", prefix))
 			for _, router := range []string{"chi", "gin"} {
-				t.Run(router, func(t *testing.T) { exerciseHTTP(t, router, newScheduler(t)) })
+				t.Run(router, func(t *testing.T) { exerciseHTTP(t, router, newScheduler(t), db) })
 			}
 			t.Run("transactions", func(t *testing.T) {
 				must(t, s.Register(tl.Job{Name: jobName, Handler: func(context.Context, tl.Task) error { return nil }}))
@@ -92,7 +92,7 @@ func TestWeb(t *testing.T) {
 	}
 }
 
-func exerciseHTTP(t *testing.T, router string, s *tl.Scheduler) {
+func exerciseHTTP(t *testing.T, router string, s *tl.Scheduler, db *sql.DB) {
 	var calls atomic.Int32
 	gate := make(chan struct{})
 	must(t, s.Register(tl.Job{Name: jobName, Handler: func(ctx context.Context, task tl.Task) error {
@@ -104,24 +104,62 @@ func exerciseHTTP(t *testing.T, router string, s *tl.Scheduler) {
 			return ctx.Err()
 		}
 	}}))
-	h, err := routes(router, s)
+	// Hold the only connection until Start is blocked in schema validation.
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	db.SetMaxOpenConns(1)
+	defer db.SetMaxOpenConns(0)
+	conn, err := db.Conn(ctx)
 	must(t, err)
-	must(t, s.Start(t.Context()))
-	defer func() {
-		drain, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if err := s.Shutdown(drain); err != nil {
-			t.Error(err)
+	defer conn.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	addr := ln.Addr().(*net.TCPAddr)
+	must(t, ln.Close())
+	waits := db.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, slog.Default(), s, addr.Port, router) }()
+	for db.Stats().WaitCount == waits {
+		select {
+		case err := <-done:
+			t.Fatal("premature startup exit", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
 		}
-	}()
-	srv := httptest.NewServer(h)
-	defer srv.Close()
+	}
+	if c, err := net.DialTimeout("tcp", addr.String(), time.Second); err == nil {
+		c.Close()
+		t.Fatal("listener opened before scheduler initialization")
+	}
+	must(t, conn.Close())
+	db.SetMaxOpenConns(0)
+	base := "http://" + addr.String()
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}, Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	for {
+		res, err := client.Get(base + "/runs")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatal(res.Status)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("startup failed", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	call := func(method, path, body string, status int) entry {
 		t.Helper()
-		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(body))
 		must(t, err)
 		req.Header.Set("Idempotency-Key", router)
-		res, err := srv.Client().Do(req)
+		res, err := client.Do(req)
 		must(t, err)
 		defer res.Body.Close()
 		if res.StatusCode != status {
@@ -143,6 +181,15 @@ func exerciseHTTP(t *testing.T, router string, s *tl.Scheduler) {
 	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		run := call("GET", "/runs/"+id, "", 200)
 		if run.Status == tl.StatusSucceeded && run.ID == id && calls.Load() == 1 {
+			// Release the test client's sockets before timing the server drain.
+			client.CloseIdleConnections()
+			cancel()
+			select {
+			case err := <-done:
+				must(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("server did not stop")
+			}
 			return
 		}
 	}
