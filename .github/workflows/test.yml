@@ -1,5 +1,18 @@
 name: Test and release
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment
+        type: choice
+        options: [patch, minor, major]
+        required: true
+      publish:
+        description: Publish from main after the full matrix passes
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -17,7 +30,7 @@ jobs:
         # Test one database pair normally, all supported versions for a release.
         db: >-
           ${{ fromJSON(
-          startsWith(github.event.head_commit.message, 'chore(release): v')
+          github.event_name == 'workflow_dispatch'
           && '[{"mysql":"8.0","pg":"15"}, {"mysql":"8.1","pg":"16"},
           {"mysql":"8.2","pg":"17"}, {"mysql":"8.3","pg":"18"},
           {"mysql":"8.4","pg":"19"}]'
@@ -54,11 +67,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare release candidate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: bash .github/bump.sh "$BUMP"
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: |
             go.mod
+            drivers/postgres/go.sum
             integration/go.sum
             examples/web/go.sum
       - name: Check formatting and core dependencies
@@ -69,6 +89,8 @@ jobs:
       - name: Vet and test all modules
         shell: bash
         run: |
+          (cd integration && go vet github.com/aweffr/ticklease/drivers/postgres &&
+            go test -race -count=1 github.com/aweffr/ticklease/drivers/postgres)
           for module in . integration examples/web; do
             echo "::group::$module"
             (cd "$module" && go vet ./... && go test -race -count=1 -v ./...)
@@ -77,32 +99,74 @@ jobs:
           grep 'verified server' "$RUNNER_TEMP/tests.log" \
             >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Exercise real timers and PgBouncer transaction pooling
+        if: github.event_name == 'workflow_dispatch' && matrix.go == 'stable' && matrix.db.pg == '19'
+        env:
+          TICKLEASE_LONG_TESTS: '1'
+          PGBOUNCER_DSN: postgres://ticklease:test@127.0.0.1:16432/ticklease?sslmode=disable&default_query_exec_mode=simple_protocol
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y pgbouncer postgresql
+          export TICKLEASE_PGBIN="$(pg_config --bindir)"
+          cat > "$RUNNER_TEMP/bouncer.ini" <<'INI'
+          [databases]
+          ticklease = host=127.0.0.1 port=5432 dbname=ticklease user=ticklease password=test
+          [pgbouncer]
+          listen_addr=127.0.0.1
+          listen_port=16432
+          auth_type=any
+          pool_mode=transaction
+          INI
+          /usr/sbin/pgbouncer "$RUNNER_TEMP/bouncer.ini" &
+          trap 'kill "$!"' EXIT
+          cd integration
+          go test -race -count=1 -v -run 'TestPgBouncer|TestPostgresSafetyScan|TestPostgresFaults' .
+
   release:
     needs: test
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'chore(release): v')
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Publish and verify
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Publish both modules and verify installation
         env:
           GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          subject=$(git log -1 --format=%s)
-          number='(0|[1-9][0-9]*)'
-          [[ $subject =~ ^chore\(release\):\ (v$number\.$number\.$number)$ ]]
-          tag=${BASH_REMATCH[1]}
-          test -s "releases/$tag.md"
-          ref="refs/tags/$tag"
-          git push origin "$GITHUB_SHA:$ref"
+          tag=$(bash .github/bump.sh "$BUMP")
+          adapter="drivers/postgres/$tag"
+          git add README.md integration/go.mod drivers/postgres/go.mod examples/web/go.mod
+          if git rev-parse --verify --quiet "refs/tags/$tag"; then
+            # A rerun after publishing the refs can finish verification only.
+            test "$(git rev-parse "$tag^")" = "$GITHUB_SHA"
+            git diff --cached --exit-code "$tag"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "chore(release): $tag"
+            git push --atomic origin HEAD:refs/heads/main "HEAD:refs/tags/$tag" "HEAD:refs/tags/$adapter"
+            git fetch origin tag "$tag"
+          fi
+          for ref in "$tag" "$adapter"; do
+            test "$(git ls-remote origin "refs/tags/$ref" | cut -f1)" = "$(git rev-parse "$tag")"
+          done
+          (
+            cd "$(mktemp -d)"
+            go mod init example.org/check
+            export GONOPROXY='github.com/aweffr/*' GOWORK=off
+            go get "github.com/aweffr/ticklease@$tag" "github.com/aweffr/ticklease/drivers/postgres@$tag"
+            go test github.com/aweffr/ticklease github.com/aweffr/ticklease/drivers/postgres
+          )
           gh release view "$tag" >/dev/null 2>&1 ||
-            gh release create "$tag" --verify-tag --title "ticklease $tag" \
-              --notes-file "releases/$tag.md"
-          test "$(git ls-remote origin "$ref" | cut -f1)" = "$GITHUB_SHA"
+            gh release create "$tag" --verify-tag --title "ticklease $tag" --notes-file "releases/$tag.md"
           gh release view "$tag" --json url,isDraft,isPrerelease \
-            --jq 'if .isDraft or .isPrerelease then error("not published")
-                  else .url end' >> "$GITHUB_STEP_SUMMARY"
+            --jq 'if .isDraft or .isPrerelease then error("not published") else .url end' >> "$GITHUB_STEP_SUMMARY"

@@ -9,10 +9,14 @@ The root package is a library.
 - `scheduler.go` owns registration, validation and lifecycle.
   `schema.go` defines tables, indexes and startup checks. `store.go` binds SQL and scopes transactions.
 - `schedule.go` owns calendar calculation, schedule publication and the cron cursor.
-- `dispatch.go` polls and fills available slots. `claims.go` handles claim, renewal and recovery transactions.
+- `dispatch.go` owns deadlines, fallback polling and available slots. `notify.go` verifies sessions and handles reconnects. `claims.go` handles claim, renewal and recovery transactions.
   `worker.go` runs handlers with cancellation. `queue.go` creates runs. `history.go` reads their history.
 - `internal/cron` contains an adapted upstream parser. Keep its license, attribution, test cases and change notes together.
 - Keep the root module compatible with Go 1.25.0 and free of external modules. Database drivers live in separate modules.
+
+- Keep one dispatcher and one optional listener. Prefer existing store and driver capabilities.
+  Only add abstractions for concrete needs. Deployment uses a stopped upgrade without compatibility shims.
+- PostgreSQL lives in `drivers/postgres`. Use the integration module’s local replacements to test the adapter before tagging.
 
 ## Invariants
 
@@ -40,6 +44,7 @@ Never commit a connection string containing real credentials.
 gofmt -l .
 GOPROXY=off go list -m all    # Only github.com/aweffr/ticklease
 go vet ./... && go test -race -count=1 ./...
+(cd integration && go test -race github.com/aweffr/ticklease/drivers/postgres)
 (cd examples/web && go vet ./... && go test -race -count=1 ./...)
 (cd integration && go vet ./... && go test -race -count=1 -v ./...)
 ```
@@ -49,8 +54,8 @@ Keep unrelated changes in separate commits.
 
 ## Releases
 
-For an authorized stable release, add `releases/vX.Y.Z.md`, update the install command in the README
-and use the exact commit subject `chore(release): vX.Y.Z` on main.
-The [workflow](.github/workflows/test.yml) waits for every job in the Go and database matrix,
-creates the tag and GitHub Release at that commit, and verifies the published tag and release.
-Never move a published tag.
+For an authorized stable release add `releases/vX.Y.Z.md`. Run Test and release on main with
+the chosen bump, first with publish off for a dry run. With publish enabled the workflow
+updates install commands and module pins, creates `chore(release): vX.Y.Z`, and atomically
+pushes main, `vX.Y.Z` and `drivers/postgres/vX.Y.Z` after all matrix jobs pass.
+Verify both modules and the GitHub Release. Never move a published tag.
