@@ -10,7 +10,8 @@ import (
 	tl "github.com/aweffr/ticklease"
 )
 
-// The next tick is deliberately later than the test deadline.
+// Isolate the local wake path: neither PostgreSQL hints nor a poll should
+// rescue a missed local wake. Event-driven timers are tested separately.
 func wakeup(t *testing.T, f fixture) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
@@ -18,7 +19,7 @@ func wakeup(t *testing.T, f fixture) {
 	release := make(chan struct{})
 	var active atomic.Int32
 	var overlap atomic.Bool
-	s, err := tl.New(f.source(f.db), tl.Config{Concurrency: 1, PollInterval: time.Hour})
+	s, err := tl.New(f.source(f.db), tl.Config{DisableNotify: true, Concurrency: 1, PollInterval: time.Hour})
 	check(t, err)
 	check(t, s.Register(tl.Job{Name: f.name, Handler: func(ctx context.Context, j tl.Task) error {
 		n := active.Add(1)

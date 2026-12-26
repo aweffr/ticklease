@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -119,6 +120,8 @@ func TestPostgresFaults(t *testing.T) {
 				}
 				t.Logf("%s: takeover after %s, second claim %s past expiry", mode, time.Since(now), history[1].StartedAt.Sub(before.AvailableAt))
 			}
+			snapshot, err := survivor.Attempts(ctx, id)
+			check(t, err)
 			if mode != "kill" {
 				if mode == "hang" {
 					time.Sleep(max(0, 3*time.Second-time.Since(now)))
@@ -128,8 +131,10 @@ func TestPostgresFaults(t *testing.T) {
 				if err := cmd.Wait(); err != nil {
 					t.Fatalf("resumed process: %v %s", err, logs.String())
 				}
-				if mode == "hang" && !strings.Contains(logs.String(), "stale claim") {
-					t.Fatalf("missing fence rejection: %s", logs.String())
+				// The resumed heartbeat may notice expiry before the stale
+				// result reaches SQL. In either order, durable history must not change.
+				if mode == "hang" && !strings.Contains(logs.String(), "resumed stale handler") {
+					t.Fatal("handler never resumed")
 				}
 			}
 			if mode == "short_pause" {
@@ -139,6 +144,9 @@ func TestPostgresFaults(t *testing.T) {
 			}
 			history, err := survivor.Attempts(ctx, id)
 			check(t, err)
+			if mode == "hang" && !slices.Equal(history, snapshot) {
+				t.Fatalf("late write changed attempts: before=%+v after=%+v", snapshot, history)
+			}
 			t.Logf("%s: durable attempts %+v", mode, history)
 		})
 	}
@@ -228,6 +236,7 @@ func TestFaultWorker(t *testing.T) {
 		var b [1]byte
 		_, _ = os.Stdin.Read(b[:])
 		if job == "hang" {
+			fmt.Fprintln(os.Stderr, "resumed stale handler")
 			return tl.Permanent(errors.New("stale write"))
 		}
 		return nil
