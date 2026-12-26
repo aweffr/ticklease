@@ -22,7 +22,7 @@
 ## 最小接入
 
 ```sh
-go get github.com/aweffr/ticklease@v1.2.0
+go get github.com/aweffr/ticklease@v1.3.0
 ```
 
 下面使用 MySQL 和应用已有的 `*sql.DB`。PostgreSQL 的构造方式见下一节。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
