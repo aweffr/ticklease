@@ -25,7 +25,7 @@
 go get github.com/aweffr/ticklease@v1.2.0
 ```
 
-把应用已有的 `*sql.DB` 传进来。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
+下面使用 MySQL 和应用已有的 `*sql.DB`。PostgreSQL 的构造方式见下一节。部署时先执行一次 `s.Migrate(ctx)` 创建三张表。下面的函数展示首次启动方式，正式部署可将迁移移到独立命令。所有实例运行相同代码。
 
 ```go
 package jobs
@@ -40,8 +40,8 @@ import (
     "github.com/aweffr/ticklease"
 )
 
-func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
-    s, err := ticklease.New(db, dialect, ticklease.Config{
+func Serve(ctx context.Context, db *sql.DB) error {
+    s, err := ticklease.New(ticklease.MySQL(db), ticklease.Config{
         PollInterval: 500 * time.Millisecond,
         Lease:        30 * time.Second,
         Concurrency:  4,
@@ -70,13 +70,40 @@ func Serve(ctx context.Context, db *sql.DB, dialect ticklease.Dialect) error {
 }
 ```
 
-- MySQL 使用 `ticklease.MySQL`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
-- PostgreSQL 使用 `ticklease.Postgres`，可选 `github.com/jackc/pgx/v5/stdlib`。
+- MySQL 使用 `ticklease.MySQL(db)`，可选 `github.com/go-sql-driver/mysql`。使用支持事务的 InnoDB。
 - 所有调度读写都连接同一个可写主库。需要独立的任务空间时可设置 `TablePrefix`。
 - Web 服务在开始监听前调用 `s.Start(startupCtx)`，同步检查表和计划。成功后即可释放启动上下文。
 - 收到退出信号后，用独立的限时上下文并行关闭 HTTP 服务和调度器。
   `s.Shutdown(ctx)` 先停止领取，等待在途任务完成并回写，最后由应用关闭数据库。见 [Web 示例](examples/web/main.go)。
 - 独立任务进程用 `s.Run(ctx)` 阻塞运行。取消后最多等待 30 秒。每个调度器只能启动一次。
+
+## PostgreSQL
+
+```sh
+go get github.com/aweffr/ticklease/drivers/postgres@v1.3.0
+```
+
+导入 `github.com/aweffr/ticklease/drivers/postgres`。使用已有的 `*pgxpool.Pool` 时，默认从池配置创建一个独立的监听连接。先停止调度器，再关闭适配器，最后由应用关闭连接池。
+
+```go
+source := postgres.New(pool)
+defer source.Close() // 仅释放 database/sql 包装器
+s, err := ticklease.New(source, ticklease.Config{})
+```
+
+| 连接方式 | 第一个参数 |
+| --- | --- |
+| pgxpool 直连 | `postgres.New(pool)` |
+| pgxpool 经 PgBouncer Transaction Pooling | `postgres.New(pool, postgres.WithListenerDSN(directDSN))` |
+| database/sql、sqlx、GORM | `postgres.NewSQL(db, postgres.WithListenerDSN(directDSN))`，其中 db 为底层 `*sql.DB` |
+| 只轮询 | `postgres.NewSQL(db)`，第二个参数设为 `ticklease.Config{DisableNotify: true}` |
+
+每个开启通知的调度器启动后额外占用一个会话。监听地址必须直连同一写库或使用 Session Pooling。业务连接可以走 Transaction Pooling。无法提供独立会话时应显式关闭通知。探测成功不能保证事务池长期保留订阅。Statement Pooling 不支持任务事务。
+
+- 默认在入队事务内调用 `pg_notify`。通知只在提交后投递。数据库拒绝通知时，写入或提交也会失败。需要 `PREPARE TRANSACTION` 的应用应关闭通知。
+- 监听健康时，数据库时间决定下一次到期检查。每 30 秒独立补扫一次，每 60 秒验证通知链路。领取和续租不广播，新租约过期可能额外等待接近 30 秒才被发现。
+- 监听断开或探测失败后按 `PollInterval` 轮询，重连成功后补扫。用 `s.Stats()` 查看 `NotifyState`、业务通知数、重连次数、最近验证成功时间和降级起点。启动验证完成前状态为 `NotifyDegraded`。降级和恢复会写结构化日志。
+- **v1.3.0 包含不兼容的 Go API 变更。** 请停机升级并按[迁移指南](releases/v1.3.0.md)调整构造函数和事务参数。已有任务表无需改动。
 
 ## 数据库时钟和表前缀
 
@@ -137,7 +164,7 @@ slog.Info("run", "status", run.Status, "attempts", len(attempts))
 - `Enqueue(ctx, req)` 和 `EnqueueTx(ctx, tx, req)` 都按任务名和业务键去重。相同请求返回已有 ID，即使任务已经完成。
 - `Payload` 上限为 `ticklease.MaxPayloadBytes`（49,149 字节）。
   参数字节不同，或显式传入的 `At` 与原计划相差至少一个 Unix 毫秒刻度，均返回 `ErrConflict`。省略时间不会修改已有计划。
-- `EnqueueTx` 只使用传入的 `*sql.Tx`，由应用提交或回滚。任务去重不涵盖同一事务里的其他业务写入。
+- `EnqueueTx` 使用 `ticklease.SQLTx(tx)` 包装 `*sql.Tx`，使用 `postgres.Tx(tx)` 包装原生 `pgx.Tx`。必须与调度器指向同一数据库，由应用提交或回滚。任务去重不涵盖同一事务里的其他业务写入。
   MySQL 事务至少使用 `READ COMMITTED`（读已提交），建议在事务末尾入队，减少并发同键写入的锁等待。
   见[订单到期处理](example_test.go)和 [sqlx、GORM 示例](examples/web/integration_test.go)。
 - `Runs(ctx, name, limit)` 按计划时间倒序列出最近的运行，`limit` 范围为 1 至 1000。
@@ -147,13 +174,14 @@ slog.Info("run", "status", run.Status, "attempts", len(attempts))
 - `Permanent(err)` 表示无需再试。普通错误、超时和处理函数内的 panic 均受尝试上限约束。
 - 人工补跑用新的业务键创建一条新运行。保留原运行和每次失败记录。重放前先确认下游结果，尤其是执行结果未知的过期任务。
 
-普通 `Enqueue` 成功后会唤醒本实例。有积压时，执行名额释放后继续领取。其他实例提交的任务和 `EnqueueTx` 提交的任务由轮询发现。
+普通 `Enqueue` 成功后会唤醒本实例。有积压时，执行名额释放后继续领取。其他实例提交的任务和 `EnqueueTx` 提交的任务通过 PostgreSQL 通知或轮询发现。
 
 ## 默认行为
 
 | 配置 | 默认值 | 约定 |
 | --- | --- | --- |
-| `PollInterval` | 1 秒 | 同一间隔检查计划、过期租约、待执行任务 |
+| `PollInterval` | 1 秒 | MySQL、关闭通知或监听降级时的检查间隔 |
+| `DisableNotify` | false | PostgreSQL 设为 true 同时关闭发送和监听 |
 | `Concurrency` | 4 | 每个进程的处理函数并发上限 |
 | `Lease` | 30 秒 | 最短 300 毫秒，约每三分之一租期续租一次 |
 | `TablePrefix` | 空字符串 | 默认 `tl_*`，例如 `orders` 对应 `orders_tl_*` |

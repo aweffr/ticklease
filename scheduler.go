@@ -16,17 +16,22 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/aweffr/ticklease/internal/driver"
 )
 
-// Dialect selects the schema and bind parameter syntax.
-type Dialect string
+// Database is constructed by MySQL or the drivers/postgres adapter.
+type Database = driver.Database
 
 const (
-	MySQL    Dialect = "mysql"
-	Postgres Dialect = "postgres"
+	mysql    = "mysql"
+	postgres = "postgres"
 )
 
-// Config's zero value uses a one-second poll, a 30-second lease, four
+// MySQL uses the caller's pool for polling and task persistence.
+func MySQL(db *sql.DB) Database { return Database{Pool: db, Dialect: mysql} }
+
+// Config's zero value enables PostgreSQL notifications, a one-second fallback poll, a 30-second lease, four
 // concurrent handlers, a generated worker ID, and slog.Default().
 type Config struct {
 	PollInterval time.Duration // At least 1 ms.
@@ -36,7 +41,8 @@ type Config struct {
 	Logger       *slog.Logger
 	// TablePrefix "orders" selects orders_tl_* tables and indexes. Empty uses
 	// tl_*. Use 1..46 lowercase ASCII letters, digits or _, starting with a letter.
-	TablePrefix string
+	TablePrefix   string
+	DisableNotify bool // PostgreSQL only. Use polling and omit transactional notifications.
 }
 
 // Job defines one registered handler. Cron is optional. MaxAttempts includes
@@ -80,10 +86,13 @@ type runPolicy struct {
 	retryMS, timeoutMS int64
 }
 
-// Scheduler owns no database connections beyond the supplied pool.
+// Scheduler manages its listener. The caller owns the database pool.
 // Register all jobs before calling Start or Run. A Scheduler is single-use.
 type Scheduler struct {
 	db          store
+	listen      func(context.Context, string, string) (driver.Listener, error)
+	stats       Stats
+	lastReport  map[string]time.Time
 	cfg         Config
 	mu          sync.RWMutex
 	done        chan struct{}
@@ -101,12 +110,20 @@ func validText(s string) bool {
 }
 
 // New validates configuration without contacting the database.
-func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
+func New(source Database, cfg Config) (*Scheduler, error) {
+	db, dialect := source.Pool, source.Dialect
+	if source.ConfigError != nil {
+		return nil, source.ConfigError
+	}
+	notify := dialect == postgres && !cfg.DisableNotify
+	if notify && source.Listen == nil {
+		return nil, errors.New("ticklease: PostgreSQL notifications require a listener DSN")
+	}
 	if db == nil {
 		return nil, errors.New("ticklease: nil database")
 	}
-	if dialect != MySQL && dialect != Postgres {
-		return nil, fmt.Errorf("ticklease: unsupported dialect %q, use MySQL or Postgres", dialect)
+	if dialect != mysql && dialect != postgres {
+		return nil, fmt.Errorf("ticklease: unsupported dialect %q", dialect)
 	}
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = time.Second
@@ -135,9 +152,15 @@ func New(db *sql.DB, dialect Dialect, cfg Config) (*Scheduler, error) {
 	case len(cfg.WorkerID) > 128 || !validText(cfg.WorkerID):
 		return nil, errors.New("ticklease: WorkerID must be valid UTF-8 without NUL, up to 128 bytes")
 	}
+	state := NotifyDisabled
+	if notify {
+		state = NotifyDegraded
+	}
 	return &Scheduler{
-		db:  store{pool: db, session: session{conn: db, dialect: dialect, prefix: cfg.TablePrefix}},
-		cfg: cfg, jobs: make(map[string]definition), ready: make(chan struct{}, 1),
+		listen: source.Listen,
+		stats:  Stats{NotifyState: state},
+		db:     store{pool: db, session: session{conn: sqlConn{db}, dialect: dialect, prefix: cfg.TablePrefix, notify: notify}},
+		cfg:    cfg, jobs: make(map[string]definition), ready: make(chan struct{}, 1),
 	}, nil
 }
 

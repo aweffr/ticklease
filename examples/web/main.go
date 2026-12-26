@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aweffr/ticklease"
+	"github.com/aweffr/ticklease/drivers/postgres"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -42,9 +43,9 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int, route
 	if (my == "") == (pg == "") {
 		return errors.New("set exactly one of MYSQL_DSN and POSTGRES_DSN")
 	}
-	driver, dsn, dialect := "mysql", my, ticklease.MySQL
+	driver, dsn := "mysql", my
 	if pg != "" {
-		driver, dsn, dialect = "pgx", pg, ticklease.Postgres
+		driver, dsn = "pgx", pg
 	}
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
@@ -60,7 +61,11 @@ func run(ctx context.Context, logger *slog.Logger, migrate bool, port int, route
 		return errors.New("database unavailable, check the DSN and connectivity")
 	}
 
-	s, err := ticklease.New(db, dialect, ticklease.Config{
+	source := ticklease.MySQL(db)
+	if pg != "" {
+		source = postgres.NewSQL(db, postgres.WithListenerDSN(pg))
+	}
+	s, err := ticklease.New(source, ticklease.Config{
 		PollInterval: time.Second, Lease: 30 * time.Second,
 		Concurrency: 2, Logger: logger,
 	})

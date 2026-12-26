@@ -31,7 +31,7 @@ func TestSQLBoundary(t *testing.T) {
 				if ptr, ok := recv.(*ast.StarExpr); ok {
 					recv = ptr.X
 				}
-				if id, ok := recv.(*ast.Ident); ok && (id.Name == "store" || id.Name == "session") {
+				if id, ok := recv.(*ast.Ident); ok && (id.Name == "store" || id.Name == "session" || id.Name == "sqlConn") {
 					continue
 				}
 			}
@@ -39,7 +39,7 @@ func TestSQLBoundary(t *testing.T) {
 				if sel, ok := n.(*ast.SelectorExpr); ok {
 					switch sel.Sel.Name {
 					case "Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext", "Prepare", "PrepareContext":
-						t.Errorf("%s: route %s through store or session", files.Position(sel.Pos()), sel.Sel.Name)
+						t.Errorf("%s: route %s through the store", files.Position(sel.Pos()), sel.Sel.Name)
 					}
 				}
 			}

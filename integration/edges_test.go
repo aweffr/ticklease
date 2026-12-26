@@ -30,7 +30,7 @@ func blockedCandidate(t *testing.T, f fixture) {
 	check(t, err)
 	defer tx.Rollback()
 	query := "UPDATE tl_runs SET worker_id='held' WHERE id=?"
-	if f.dialect == tl.Postgres {
+	if f.dialect == "postgres" {
 		query = "UPDATE tl_runs SET worker_id='held' WHERE id=$1"
 	}
 	_, err = tx.ExecContext(ctx, query, first)
@@ -80,7 +80,7 @@ func transactional(t *testing.T, f fixture) {
 	tx, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx.Rollback()
-	id, err := s.EnqueueTx(ctx, tx, tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
+	id, err := s.EnqueueTx(ctx, tl.SQLTx(tx), tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
 	check(t, err)
 	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("uncommitted run visible", err)
@@ -101,7 +101,7 @@ func transactional(t *testing.T, f fixture) {
 	tx2, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx2.Rollback()
-	id2, err := s.EnqueueTx(ctx, tx2, tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
+	id2, err := s.EnqueueTx(ctx, tl.SQLTx(tx2), tl.Request{Job: f.name, Key: "key", Payload: []byte("hello")})
 	check(t, err)
 	time.Sleep(2 * 25 * time.Millisecond)
 	if count.Load() != 0 {

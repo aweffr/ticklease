@@ -23,7 +23,7 @@ func (f fixture) schedule(t *testing.T) schedule {
 	t.Helper()
 	var r schedule
 	q := "SELECT schedule_version,next_ms,spec,zone_name,active_run FROM tl_schedules WHERE name=?"
-	if f.dialect == tl.Postgres {
+	if f.dialect == "postgres" {
 		q = strings.Replace(q, "?", "$1", 1)
 	}
 	check(t, f.db.QueryRowContext(t.Context(), q, f.name).Scan(&r.version, &r.next, &r.spec, &r.zone, &r.active))
@@ -33,8 +33,9 @@ func (f fixture) schedule(t *testing.T) schedule {
 func (f fixture) setNext(t *testing.T, at time.Time) {
 	t.Helper()
 	q := "UPDATE tl_schedules SET next_ms=? WHERE name=?"
-	if f.dialect == tl.Postgres {
-		q = "UPDATE tl_schedules SET next_ms=$1 WHERE name=$2"
+	if f.dialect == "postgres" {
+		// Mirror schedule publication when moving the cursor outside the API.
+		q = "UPDATE tl_schedules SET next_ms=$1 WHERE name=$2 RETURNING pg_notify('tl_ready', '')"
 	}
 	_, err := f.db.ExecContext(t.Context(), q, at.UnixMilli(), f.name)
 	check(t, err)
@@ -218,7 +219,7 @@ func staleCalendar(t *testing.T, f fixture) {
 	check(t, err)
 	defer tx.Rollback()
 	q := "UPDATE tl_schedules SET schedule_version=2,spec='@every 2h' WHERE name=?"
-	if f.dialect == tl.Postgres {
+	if f.dialect == "postgres" {
 		q = strings.Replace(q, "?", "$1", 1)
 	}
 	_, err = tx.ExecContext(ctx, q, f.name)

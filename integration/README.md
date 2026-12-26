@@ -4,7 +4,7 @@
 
 ## 当前验证范围
 
-每个数据库运行 26 个集成场景。在 v1.1.0 的 16 个场景基础上增加以下 10 个场景。
+核心场景在两个数据库运行。PostgreSQL 另有[通知测试](notify_test.go)，覆盖真实断连、事务可见性、重连补扫、关闭通知和降级。
 
 - [生命周期](edges_test.go)覆盖停机期间跨租期续租和独立进程收到退出信号后等待任务完成。
 - [事务入队](enqueue_test.go)覆盖事务内重复提交、旧快照读取、并发同键提交或回滚、在途任务续租。
@@ -72,3 +72,25 @@ TICKLEASE_EXPECT_MYSQL=8.0 TICKLEASE_EXPECT_POSTGRES=15 \
 
 - 日常推送和拉取请求使用 MySQL 8.4 和 PostgreSQL 19，共 2 组。
 - 发布提交覆盖 MySQL 8.0 至 8.4 和 PostgreSQL 15 至 19，共 10 组。全部通过后才创建标签和 GitHub Release。
+
+
+## 事件驱动专项验证
+
+在 integration 目录运行。PGBOUNCER_DSN 指向同一数据库的事务池入口，POSTGRES_DSN 直连。长测试实际等待 30 秒补扫和 60 秒健康检查。断连测试只终止自己创建的监听会话。
+
+```sh
+TICKLEASE_LONG_TESTS=1 go test -race -count=1 -v -run 'TestPgBouncer|TestPostgresSafetyScan' .
+go run ./bench idle 10
+go run ./bench latency 300
+go run ./bench burst 3000
+```
+
+用独占的临时 PostgreSQL 实例，空闲测试需预加载 pg_stat_statements 并允许创建扩展。它统计 65 秒内测试前缀的 SQL 和探测发送。延迟从生产者入队返回到消费者开始执行。积压测试先入队再启动 8 个执行槽位，等待最后一次回写提交。比较两个版本时使用同一数据库配置、相同负载和多轮交替顺序。
+
+### Linux 故障注入
+
+```sh
+TICKLEASE_PGBIN="$(pg_config --bindir)" go test -race -count=1 -v -run '^TestPostgresFaults$' .
+```
+
+以非 root 用户执行。测试从 `TICKLEASE_PGBIN` 运行 initdb 和 pg_ctl，只对测试目录中新建的私有 Unix socket 集群执行 immediate 停库和恢复，绝不操作 POSTGRES_DSN 的服务器。测试还会对子进程发送 SIGKILL、SIGSTOP 和 SIGCONT，覆盖小于和大于两秒租期的进程暂停，核对尝试历史、接管时机、迟到结果拒绝和降级日志。

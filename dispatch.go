@@ -2,7 +2,10 @@ package ticklease
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -16,26 +19,102 @@ func (s *Scheduler) wake() {
 	}
 }
 
+const safetyInterval = 30 * time.Second
+
+// nextDelay uses the same predicates and statement clock as the candidate
+// reads. Running.available_ms is the lease expiry. Exclude pending work when
+// full, otherwise an overdue queue would keep a saturated worker spinning.
+func (s *Scheduler) nextDelay(ctx context.Context, names, periodic []string, free bool) time.Duration {
+	in, args := filter(names)
+	// A separate min per status permits a first-row lookup on tl_runs_due.
+	// PostgreSQL LEAST ignores NULL inputs. Send one statement for all minima.
+	query := "SELECT @now_ms, LEAST((SELECT min(available_ms) FROM tl_runs WHERE status='running' AND name IN " + in + ")"
+	if free {
+		query += ", (SELECT min(available_ms) FROM tl_runs WHERE status='pending' AND name IN " + in + ")"
+		args = append(args, args...)
+	}
+	if len(periodic) > 0 {
+		list, more := filter(periodic)
+		query += ", (SELECT min(next_ms) FROM tl_schedules WHERE active_run='' AND name IN " + list + ")"
+		args = append(args, more...)
+	}
+	query += ")"
+	var now int64
+	var next sql.NullInt64
+	read, cancel := s.operation(ctx)
+	defer cancel()
+	before := time.Now()
+	if err := s.db.row(read, query, args...).Scan(&now, &next); err != nil {
+		s.report(ctx, "next deadline", err)
+		return s.cfg.PollInterval
+	}
+	if !next.Valid || next.Int64 >= now+safetyInterval.Milliseconds() {
+		return safetyInterval
+	}
+	if next.Int64 <= now {
+		// A lost race or locked row should not cause a zero-delay busy loop.
+		return 25 * time.Millisecond
+	}
+	return max(time.Millisecond, time.Duration(next.Int64-now)*time.Millisecond-time.Since(before))
+}
+
 func (s *Scheduler) loop(ctx, tasks context.Context, names, periodic []string) {
-	ticker := time.NewTicker(s.cfg.PollInterval)
-	defer ticker.Stop()
+	if s.db.notify {
+		done := make(chan struct{})
+		go func() { defer close(done); s.monitor(ctx) }()
+		defer func() { <-done }()
+	} else if s.db.dialect == postgres {
+		s.cfg.Logger.InfoContext(ctx, "ticklease: notifications disabled", "worker", s.cfg.WorkerID)
+	}
+	timer := time.NewTimer(s.cfg.PollInterval)
+	defer timer.Stop()
+	var safety <-chan time.Time
+	if s.db.notify {
+		ticker := time.NewTicker(safetyInterval)
+		defer ticker.Stop()
+		safety = ticker.C
+	}
 	// The dispatcher owns the count. A worker releases its slot only after
 	// persisting the result. No worker waits for the dispatcher to exit.
-	finished := make(chan struct{}, s.cfg.Concurrency)
+	finished := make(chan runSource, s.cfg.Concurrency)
 	active := 0
 	launch := func(c claim) {
 		active++
 		go func() {
-			defer func() { finished <- struct{}{} }()
+			defer func() { finished <- c.source }()
 			s.execute(tasks, c)
 		}()
 	}
 	poll, pending := true, true
+	healthy := false
+	var deadline time.Time
+	replan := false
 	for ctx.Err() == nil {
+		if s.db.notify {
+			next := s.Stats().NotifyState == NotifyHealthy
+			if next != healthy {
+				healthy = next
+				poll, pending = true, true
+				if healthy {
+					timer.Stop()
+					deadline = time.Time{}
+				} else {
+					timer.Reset(s.cfg.PollInterval)
+				}
+			}
+		}
 		if poll {
+			replan = true
 			s.fireDue(ctx, periodic)
 			s.recoverExpired(ctx, names)
 			poll = false
+		}
+		// Only this goroutine receives from finished. Reclaim already released
+		// slots together so one candidate page can fill them without waiting.
+		for range len(finished) {
+			source := <-finished
+			active--
+			replan = replan || source == cronOccurrence
 		}
 		if pending && active < s.cfg.Concurrency {
 			pending = s.dispatch(ctx, names, s.cfg.Concurrency-active, launch)
@@ -44,14 +123,34 @@ func (s *Scheduler) loop(ctx, tasks context.Context, names, periodic []string) {
 				s.wake()
 			}
 		}
+		// When slots turn over under sustained backlog, keep the existing
+		// maintenance deadline. New hints can advance it, never postpone it.
+		if healthy && (replan || !pending) {
+			delay := s.nextDelay(ctx, names, periodic, active < s.cfg.Concurrency)
+			if delay < safetyInterval && (deadline.IsZero() || delay < time.Until(deadline)) {
+				deadline = time.Now().Add(delay)
+				timer.Reset(delay)
+			}
+			replan = false
+		}
 		select {
 		case <-ctx.Done():
-		case <-ticker.C:
+		case <-safety:
+			poll, pending = true, true
+		case <-timer.C:
+			deadline = time.Time{}
+			if !healthy {
+				timer.Reset(s.cfg.PollInterval)
+			}
 			poll, pending = true, true
 		case <-s.ready:
+			replan = true
 			pending = true
-		case <-finished:
+		case source := <-finished:
 			active--
+			// Resolving a Cron occurrence can expose an overdue schedule even
+			// while other slots continue draining an unrelated backlog.
+			replan = source == cronOccurrence
 		}
 	}
 	for range active {
@@ -60,9 +159,39 @@ func (s *Scheduler) loop(ctx, tasks context.Context, names, periodic []string) {
 }
 
 func (s *Scheduler) report(ctx context.Context, op string, err error) {
-	if err != nil && ctx.Err() == nil {
-		s.cfg.Logger.ErrorContext(ctx, "ticklease: "+op, "worker", s.cfg.WorkerID, "error", err)
+	if err == nil || ctx.Err() != nil {
+		return
 	}
+	// Bound the key space to operation names, never run IDs. The caller that
+	// loses a specific result still gets a separate per-attempt warning.
+	kind, _, _ := strings.Cut(op, " ")
+	now := time.Now()
+	s.mu.Lock()
+	if s.lastReport == nil {
+		s.lastReport = make(map[string]time.Time)
+	}
+	last := s.lastReport[kind]
+	if now.Sub(last) < time.Minute {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReport[kind] = now
+	s.mu.Unlock()
+	s.cfg.Logger.ErrorContext(ctx, "ticklease: "+op, "worker", s.cfg.WorkerID, "error", databaseError(err))
+}
+
+// Driver messages can include connection parameters or offending row values.
+func databaseError(err error) string {
+	for _, known := range []error{errLost, context.DeadlineExceeded, context.Canceled, sql.ErrNoRows} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		return "SQLSTATE " + state.SQLState()
+	}
+	return fmt.Sprintf("%T", err)
 }
 
 func (s *Scheduler) fireDue(ctx context.Context, names []string) {

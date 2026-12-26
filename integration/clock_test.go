@@ -21,7 +21,7 @@ func databaseClock(t *testing.T, f fixture) {
 	pool.SetMaxOpenConns(1)
 	zone := "SET time_zone = '+05:45'"
 	reference := "SELECT FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000)"
-	if f.dialect == tl.Postgres {
+	if f.dialect == "postgres" {
 		zone = "SET TIME ZONE 'Asia/Kathmandu'"
 		reference = "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000) AS BIGINT)"
 	}
@@ -32,7 +32,7 @@ func databaseClock(t *testing.T, f fixture) {
 		check(t, f.db.QueryRowContext(ctx, reference).Scan(&ms))
 		return time.UnixMilli(ms).UTC()
 	}
-	s, err := tl.New(pool, f.dialect, tl.Config{})
+	s, err := tl.New(f.source(pool), tl.Config{})
 	check(t, err)
 	check(t, s.Register(tl.Job{Name: f.name, Handler: func(context.Context, tl.Task) error { return nil }}))
 	before := read()
@@ -47,7 +47,7 @@ func databaseClock(t *testing.T, f fixture) {
 	defer tx.Rollback()
 	time.Sleep(40 * time.Millisecond)
 	before = read()
-	id, err := s.EnqueueTx(ctx, tx, tl.Request{Job: f.name, Key: "inside"})
+	id, err := s.EnqueueTx(ctx, tl.SQLTx(tx), tl.Request{Job: f.name, Key: "inside"})
 	check(t, err)
 	after := read()
 	check(t, tx.Commit())

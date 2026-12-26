@@ -119,7 +119,7 @@ func (s *Scheduler) execute(parent context.Context, c claim) {
 	write := context.WithoutCancel(parent) // resolve applies its own transaction timeout.
 	err := s.resolve(write, c.candidate, result)
 	if err != nil {
-		s.cfg.Logger.WarnContext(write, "ticklease: result not committed", "run", c.id, "attempt", c.attempt, "error", err)
+		s.cfg.Logger.WarnContext(write, "ticklease: result not committed", "run", c.id, "attempt", c.attempt, "error", databaseError(err))
 	} else if result.status == StatusFailed {
 		s.cfg.Logger.WarnContext(write, "ticklease: attempt failed", "run", c.id, "attempt", c.attempt, "error", result.message)
 	}

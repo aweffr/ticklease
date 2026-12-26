@@ -139,6 +139,9 @@ func (s *Scheduler) resolve(ctx context.Context, r candidate, result attemptResu
 		} else {
 			args = append(args, s.cfg.WorkerID)
 		}
+		if o.status == StatusPending {
+			guard += tx.hint()
+		}
 		err = tx.updateOne(ctx, `UPDATE tl_runs
  SET status=?,available_ms=?,finished_ms=?,last_error=?
  WHERE id=? AND status=? AND attempt=?`+guard, args...)

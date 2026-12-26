@@ -16,20 +16,27 @@ import (
 	"time"
 
 	tl "github.com/aweffr/ticklease"
+	"github.com/aweffr/ticklease/drivers/postgres"
 	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // Use disposable databases. Each test creates a new job name and leaves its
 // history in place so a failed run can be inspected without reproducing it.
 type backend struct {
 	driver, env string
-	dialect     tl.Dialect
+	dialect     string
+}
+
+func (b backend) source(db *sql.DB) tl.Database {
+	if b.driver == "pgx" {
+		return postgres.NewSQL(db, postgres.WithListenerDSN(os.Getenv(b.env)))
+	}
+	return tl.MySQL(db)
 }
 
 var databases = []backend{
-	{"mysql", "MYSQL_DSN", tl.MySQL},
-	{"pgx", "POSTGRES_DSN", tl.Postgres},
+	{"mysql", "MYSQL_DSN", "mysql"},
+	{"pgx", "POSTGRES_DSN", "postgres"},
 }
 
 type fixture struct {
@@ -58,7 +65,7 @@ func TestDatabases(t *testing.T) {
 				t.Fatalf("expected %s %s, got %s", b.dialect, want, version)
 			}
 			t.Logf("verified server %s %s", b.dialect, version)
-			s, err := tl.New(db, b.dialect, tl.Config{})
+			s, err := tl.New(b.source(db), tl.Config{})
 			check(t, err)
 			check(t, s.Migrate(t.Context()))
 			check(t, s.Migrate(t.Context()))
@@ -80,6 +87,11 @@ func TestDatabases(t *testing.T) {
 			run("enqueue_race", enqueueRace)
 			run("replay_during_execution", replayDuringExecution)
 			run("wakeup", wakeup)
+			if b.driver == "pgx" {
+				run("notify", notify)
+				run("fallback", fallback)
+				run("silent_probe", silentProbe)
+			}
 			run("burst", burst)
 			run("table_prefix", tablePrefix)
 			run("database_clock", databaseClock)
@@ -108,7 +120,7 @@ const lease = 900 * time.Millisecond
 
 func (f fixture) node(t *testing.T, id string, job tl.Job) *tl.Scheduler {
 	t.Helper()
-	s, err := tl.New(f.db, f.dialect, tl.Config{
+	s, err := tl.New(f.source(f.db), tl.Config{
 		WorkerID: id, PollInterval: 25 * time.Millisecond, Concurrency: 2, Lease: lease,
 	})
 	check(t, err)
@@ -168,7 +180,7 @@ func finished(t *testing.T, s *tl.Scheduler, id, status string, attempts ...stri
 
 func (f fixture) now(t *testing.T) time.Time {
 	t.Helper()
-	s, err := tl.New(f.db, f.dialect, tl.Config{})
+	s, err := tl.New(f.source(f.db), tl.Config{})
 	check(t, err)
 	now, err := s.Now(t.Context())
 	check(t, err)
@@ -402,7 +414,7 @@ func staleOwner(t *testing.T, f fixture, shutdown bool) {
 	isolated.SetMaxOpenConns(1)
 	t.Cleanup(func() { isolated.Close() })
 	var logs strings.Builder
-	first, err := tl.New(isolated, f.dialect, tl.Config{
+	first, err := tl.New(f.source(isolated), tl.Config{
 		WorkerID: "same-owner", Lease: lease, PollInterval: 25 * time.Millisecond,
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	})

@@ -23,7 +23,7 @@ func tablePrefix(t *testing.T, f fixture) {
 	for _, spec := range []string{"@every 1h", "@every 2h"} {
 		prefix := "team_" + strings.ToLower(rand.Text())
 		prefix += strings.Repeat("x", 46-len(prefix)) // Exercise the longest index name.
-		s, err := tl.New(f.db, f.dialect, tl.Config{
+		s, err := tl.New(f.source(f.db), tl.Config{
 			TablePrefix: prefix, WorkerID: prefix, PollInterval: 25 * time.Millisecond,
 		})
 		check(t, err)
@@ -67,7 +67,11 @@ func tablePrefix(t *testing.T, f fixture) {
 	// Force the same instant in both schedules, without waiting for an hour.
 	for _, team := range tenants {
 		finished(t, team.s, team.id, "succeeded", "failed", "succeeded")
-		_, err := f.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s_tl_schedules SET next_ms=%d", team.prefix, at.UnixMilli()))
+		q := fmt.Sprintf("UPDATE %s_tl_schedules SET next_ms=%d", team.prefix, at.UnixMilli())
+		if f.dialect == "postgres" {
+			q += " RETURNING pg_notify('" + team.prefix + "_tl_ready','')"
+		}
+		_, err := f.db.ExecContext(ctx, q)
 		check(t, err)
 	}
 	for _, team := range tenants {

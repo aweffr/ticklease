@@ -17,14 +17,14 @@ func noop(context.Context, Task) error { return nil }
 func TestValidation(t *testing.T) {
 	db := new(sql.DB)
 	for _, c := range []Config{{Concurrency: -1}, {Lease: time.Millisecond}, {PollInterval: -time.Second}, {WorkerID: "a\x00"}} {
-		if _, err := New(db, MySQL, c); err == nil {
+		if _, err := New(MySQL(db), c); err == nil {
 			t.Errorf("accepted %+v", c)
 		}
 	}
-	if _, err := New(db, "other", Config{}); err == nil {
+	if _, err := New(Database{Pool: db, Dialect: "other"}, Config{}); err == nil {
 		t.Fatal("accepted invalid dialect")
 	}
-	s, err := New(db, Postgres, Config{})
+	s, err := New(MySQL(db), Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestSchedules(t *testing.T) {
-	s, _ := New(new(sql.DB), MySQL, Config{})
+	s, _ := New(MySQL(new(sql.DB)), Config{})
 	for _, j := range []Job{{Name: "report", Cron: "0 8 * * *", TimeZone: "Asia/Shanghai", Handler: noop}, {Name: "poll", Cron: "@every 10s", Handler: noop}} {
 		if err := s.Register(j); err != nil {
 			t.Fatal(err)
@@ -115,10 +115,10 @@ func TestBudget(t *testing.T) {
 func TestPortableSQLAndErrors(t *testing.T) {
 	q := "UPDATE x SET a=? WHERE b=?"
 	for _, tc := range []struct {
-		d    Dialect
+		d    string
 		want string
-	}{{MySQL, q}, {Postgres, "UPDATE x SET a=$1 WHERE b=$2"}} {
-		s, _ := New(new(sql.DB), tc.d, Config{})
+	}{{mysql, q}, {postgres, "UPDATE x SET a=$1 WHERE b=$2"}} {
+		s, _ := New(Database{Pool: new(sql.DB), Dialect: tc.d}, Config{DisableNotify: true})
 		if got := s.db.bind(q); got != tc.want {
 			t.Fatal(got)
 		}
@@ -127,21 +127,21 @@ func TestPortableSQLAndErrors(t *testing.T) {
 	if !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > 4096 {
 		t.Fatal("invalid error text")
 	}
-	s, _ := New(new(sql.DB), MySQL, Config{})
+	s, _ := New(MySQL(new(sql.DB)), Config{})
 	if s.runID(oneShot, "a", "42") == s.runID(cronOccurrence, "a", "42") {
 		t.Fatal("key spaces overlap")
 	}
 }
 
 func TestTablePrefix(t *testing.T) {
-	for _, dialect := range []Dialect{MySQL, Postgres} {
+	for _, dialect := range []string{mysql, postgres} {
 		for _, bad := range []string{"9abc", "_a", "A", "a-b", "a.b", "a ", "账单", "a\x00", "a\n", "a;DROP TABLE tl_runs", "a'--", strings.Repeat("a", 47)} {
-			if _, err := New(new(sql.DB), dialect, Config{TablePrefix: bad}); err == nil || !strings.Contains(err.Error(), "TablePrefix") {
+			if _, err := New(Database{Pool: new(sql.DB), Dialect: dialect}, Config{DisableNotify: true, TablePrefix: bad}); err == nil || !strings.Contains(err.Error(), "TablePrefix") {
 				t.Errorf("%s accepted %q or returned the wrong error: %v", dialect, bad, err)
 			}
 		}
 		for _, prefix := range []string{"", "a", "tenant_02", "tl_a", strings.Repeat("a", 46)} {
-			s, err := New(new(sql.DB), dialect, Config{TablePrefix: prefix})
+			s, err := New(Database{Pool: new(sql.DB), Dialect: dialect}, Config{DisableNotify: true, TablePrefix: prefix})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,15 +162,15 @@ func TestTablePrefix(t *testing.T) {
 }
 
 func TestRunIDNamespaceWithBinaryKey(t *testing.T) {
-	base, _ := New(new(sql.DB), MySQL, Config{})
-	tenant, _ := New(new(sql.DB), MySQL, Config{TablePrefix: "once"})
+	base, _ := New(MySQL(new(sql.DB)), Config{})
+	tenant, _ := New(MySQL(new(sql.DB)), Config{TablePrefix: "once"})
 	if base.runID(oneShot, "once", "x\x00y") == tenant.runID(oneShot, "x", "y") {
 		t.Fatal("a binary key impersonated another namespace")
 	}
 }
 
 func TestCanceledStart(t *testing.T) {
-	s, err := New(new(sql.DB), Postgres, Config{})
+	s, err := New(Database{Pool: new(sql.DB), Dialect: postgres}, Config{DisableNotify: true})
 	if err != nil {
 		t.Fatal(err)
 	}

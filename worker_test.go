@@ -51,7 +51,7 @@ func TestDelayedClaimCancelsAtOriginalExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := sql.OpenDB(waitingConnector{})
 		defer db.Close()
-		s, err := New(db, MySQL, Config{Lease: 300 * time.Millisecond, Logger: slog.New(slog.DiscardHandler)})
+		s, err := New(MySQL(db), Config{Lease: 300 * time.Millisecond, Logger: slog.New(slog.DiscardHandler)})
 		if err != nil {
 			t.Fatal(err)
 		}

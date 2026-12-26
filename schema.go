@@ -81,7 +81,7 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 		}
 		parts = append(parts, "PRIMARY KEY ("+t.key+")")
 		var options string
-		if s.db.dialect == MySQL {
+		if s.db.dialect == mysql {
 			for _, idx := range t.indexes {
 				parts = append(parts, "INDEX "+idx.name+" ("+idx.columns+")")
 			}
@@ -91,7 +91,7 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 		if _, err := s.db.exec(ctx, ddl); err != nil {
 			return fmt.Errorf("ticklease: create %s: %w", t.name, err)
 		}
-		if s.db.dialect == Postgres {
+		if s.db.dialect == postgres {
 			for _, idx := range t.indexes {
 				ddl := "CREATE INDEX IF NOT EXISTS " + idx.name + " ON " + t.name + " (" + idx.columns + ")"
 				if _, err := s.db.exec(ctx, ddl); err != nil {

@@ -1,6 +1,6 @@
 # 在 Go HTTP 服务中运行定时任务
 
-每个进程都启动一个调度器，每秒轮询一次，按同一份计划每 10 秒检查一次数据库连接。每次检查限时 3 秒，最多执行 3 次，含首次执行。重复检查不会改动业务数据。
+每个进程都启动一个调度器，MySQL 每秒轮询一次，PostgreSQL 使用独立直连会话监听通知，按同一份计划每 10 秒检查一次数据库连接。每次检查限时 3 秒，最多执行 3 次，含首次执行。重复检查不会改动业务数据。
 
 ## 启动
 
@@ -33,7 +33,7 @@ curl -i -H 'Idempotency-Key: check-1' --data 'manual' http://127.0.0.1:8080/runs
 
 成功返回 202，按响应的 `Location` 路径查询本次执行状态。同键同参数返回同一 ID，同键更换请求体返回 409。
 
-事务内提交见 [exerciseTransactions](integration_test.go)。sqlx 使用 `tx.Tx`，GORM 默认事务从 `tx.Statement.ConnPool` 取得当前 `*sql.Tx`。
+事务内提交见 [exerciseTransactions](integration_test.go)。sqlx 使用 `tx.Tx`，GORM 默认事务从 `tx.Statement.ConnPool` 取得当前 `*sql.Tx`。两者均通过 `ticklease.SQLTx` 传给调度器。
 pgx 使用 `stdlib` 驱动。原生 `pgx.Tx` 不能直接传入，另开事务会失去与业务写入一起提交的保证。
 
 ## 服务边界

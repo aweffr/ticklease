@@ -21,21 +21,21 @@ func enqueueReplay(t *testing.T, f fixture) {
 	tx, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx.Rollback()
-	id, err := s.EnqueueTx(ctx, tx, req)
+	id, err := s.EnqueueTx(ctx, tl.SQLTx(tx), req)
 	check(t, err)
-	again, err := s.EnqueueTx(ctx, tx, req)
+	again, err := s.EnqueueTx(ctx, tl.SQLTx(tx), req)
 	check(t, err)
 	if again != id {
 		t.Fatal("changed ID")
 	}
 	conflict := req
 	conflict.Payload = []byte("changed")
-	if _, err = s.EnqueueTx(ctx, tx, conflict); !errors.Is(err, tl.ErrConflict) {
+	if _, err = s.EnqueueTx(ctx, tl.SQLTx(tx), conflict); !errors.Is(err, tl.ErrConflict) {
 		t.Fatal(err)
 	}
 	conflict = req
 	conflict.At = req.At.Add(time.Millisecond)
-	if _, err = s.EnqueueTx(ctx, tx, conflict); !errors.Is(err, tl.ErrConflict) {
+	if _, err = s.EnqueueTx(ctx, tl.SQLTx(tx), conflict); !errors.Is(err, tl.ErrConflict) {
 		t.Fatal(err)
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE tl_runs SET worker_id='ok' WHERE 1=0")
@@ -60,8 +60,8 @@ func enqueueReplay(t *testing.T, f fixture) {
 	req.Key = "snapshot"
 	id, err = s.Enqueue(ctx, req)
 	check(t, err)
-	again, err = s.EnqueueTx(ctx, tx, req)
-	if f.dialect == tl.Postgres {
+	again, err = s.EnqueueTx(ctx, tl.SQLTx(tx), req)
+	if f.dialect == "postgres" {
 		var state interface{ SQLState() string }
 		if !errors.As(err, &state) || state.SQLState() != "40001" {
 			t.Fatalf("expected serialization failure: %v", err)
@@ -86,14 +86,14 @@ func enqueueRace(t *testing.T, f fixture) {
 		a, err := f.db.BeginTx(ctx, nil)
 		check(t, err)
 		defer a.Rollback()
-		id, err := s.EnqueueTx(ctx, a, req)
+		id, err := s.EnqueueTx(ctx, tl.SQLTx(a), req)
 		check(t, err)
 		b, err := f.db.BeginTx(ctx, nil)
 		check(t, err)
 		defer b.Rollback()
 		done := make(chan error, 1)
 		var other string
-		go func() { var err error; other, err = s.EnqueueTx(ctx, b, req); done <- err }()
+		go func() { var err error; other, err = s.EnqueueTx(ctx, tl.SQLTx(b), req); done <- err }()
 		select {
 		case err := <-done:
 			t.Fatalf("did not wait for first transaction: %v", err)
@@ -141,7 +141,7 @@ func replayDuringExecution(t *testing.T, f fixture) {
 	tx, err := f.db.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx.Rollback()
-	again, err := s.EnqueueTx(ctx, tx, req)
+	again, err := s.EnqueueTx(ctx, tl.SQLTx(tx), req)
 	check(t, err)
 	if again != id {
 		t.Fatal("replay returned another ID")

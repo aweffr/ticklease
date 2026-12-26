@@ -8,11 +8,30 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aweffr/ticklease/internal/driver"
 )
 
 type executor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type sqlConn struct{ executor }
+
+func (c sqlConn) Row(ctx context.Context, q string, args ...any) driver.Row {
+	return c.QueryRowContext(ctx, q, args...)
+}
+
+// Tx is the transaction view accepted by EnqueueTx. Use SQLTx or postgres.Tx.
+type Tx = driver.Tx
+
+// SQLTx adapts a caller-owned transaction without taking commit or rollback authority.
+func SQLTx(tx *sql.Tx) Tx {
+	if tx == nil {
+		return nil
+	}
+	return sqlConn{tx}
 }
 
 // Only the pool can start a transaction or scan a batch. A transaction
@@ -23,8 +42,9 @@ type store struct {
 }
 
 type session struct {
-	conn    executor
-	dialect Dialect
+	conn    Tx
+	notify  bool
+	dialect string
 	prefix  string
 }
 
@@ -32,7 +52,7 @@ type session struct {
 // accompanying history or cursor change atomically.
 type transaction struct{ session }
 
-func (db store) in(tx *sql.Tx) session {
+func (db store) in(tx Tx) session {
 	q := db.session
 	q.conn = tx
 	return q
@@ -63,8 +83,8 @@ func queryAll[T any](ctx context.Context, db store, scan func(scanner) (T, error
 	return result, rows.Err()
 }
 
-func (q session) row(ctx context.Context, query string, args ...any) *sql.Row {
-	return q.conn.QueryRowContext(ctx, q.bind(query), args...)
+func (q session) row(ctx context.Context, query string, args ...any) driver.Row {
+	return q.conn.Row(ctx, q.bind(query), args...)
 }
 
 func (q session) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -102,7 +122,7 @@ func (s session) bind(q string) string {
 	if s.prefix != "" {
 		q = strings.ReplaceAll(q, "tl_", s.prefix+"_tl_")
 	}
-	if s.dialect == MySQL {
+	if s.dialect == mysql {
 		return strings.ReplaceAll(q, "@now_ms", mysqlMillis)
 	}
 	q = strings.ReplaceAll(q, "@now_ms", postgresMillis)
@@ -123,7 +143,7 @@ func (s session) bind(q string) string {
 // keepExisting applies only to replayable inserts. A cron occurrence uses
 // a strict INSERT in the same transaction that advances its cursor.
 func (s session) keepExisting(key string) string {
-	if s.dialect == Postgres {
+	if s.dialect == postgres {
 		return " ON CONFLICT (" + key + ") DO NOTHING"
 	}
 	return " ON DUPLICATE KEY UPDATE " + key + "=" + key
@@ -173,8 +193,17 @@ func (db store) transact(ctx context.Context, fn func(context.Context, transacti
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(ctx, transaction{db.in(tx)}); err != nil {
+	if err := fn(ctx, transaction{db.in(SQLTx(tx))}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RETURNING evaluates the hint only on affected rows. bind scopes tl_ready
+// with the same validated prefix as the tables. Delivery waits for COMMIT.
+func (q session) hint() string {
+	if q.notify {
+		return " RETURNING pg_notify('tl_ready', '')"
+	}
+	return ""
 }

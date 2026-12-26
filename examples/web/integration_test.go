@@ -17,6 +17,7 @@ import (
 	"time"
 
 	tl "github.com/aweffr/ticklease"
+	pg "github.com/aweffr/ticklease/drivers/postgres"
 	"github.com/jmoiron/sqlx"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -33,9 +34,8 @@ func must(t *testing.T, err error) {
 func TestWeb(t *testing.T) {
 	for _, b := range []struct {
 		driver, env string
-		dialect     tl.Dialect
 	}{
-		{"mysql", "MYSQL_DSN", tl.MySQL}, {"pgx", "POSTGRES_DSN", tl.Postgres},
+		{"mysql", "MYSQL_DSN"}, {"pgx", "POSTGRES_DSN"},
 	} {
 		t.Run(b.driver, func(t *testing.T) {
 			dsn := os.Getenv(b.env)
@@ -48,7 +48,11 @@ func TestWeb(t *testing.T) {
 			prefix := "web_" + strings.ToLower(rand.Text())
 			cfg := tl.Config{TablePrefix: prefix, PollInterval: 25 * time.Millisecond}
 			newScheduler := func(t *testing.T) *tl.Scheduler {
-				s, err := tl.New(db, b.dialect, cfg)
+				source := tl.MySQL(db)
+				if b.driver == "pgx" {
+					source = pg.NewSQL(db, pg.WithListenerDSN(dsn))
+				}
+				s, err := tl.New(source, cfg)
 				must(t, err)
 				return s
 			}
@@ -61,7 +65,7 @@ func TestWeb(t *testing.T) {
 			t.Run("transactions", func(t *testing.T) {
 				must(t, s.Register(tl.Job{Name: jobName, Handler: func(context.Context, tl.Task) error { return nil }}))
 				var driver gorm.Dialector = mysql.New(mysql.Config{Conn: db})
-				if b.dialect == tl.Postgres {
+				if b.driver == "pgx" {
 					driver = postgres.New(postgres.Config{Conn: db})
 				}
 				orm, err := gorm.Open(driver, &gorm.Config{})
@@ -204,7 +208,7 @@ func exerciseTransactions(t *testing.T, s *tl.Scheduler, x *sqlx.DB, orm *gorm.D
 	tx, err := x.BeginTxx(ctx, nil)
 	must(t, err)
 	defer tx.Rollback()
-	id, err := s.EnqueueTx(ctx, tx.Tx, req)
+	id, err := s.EnqueueTx(ctx, tl.SQLTx(tx.Tx), req)
 	must(t, err)
 	must(t, tx.Rollback())
 	if _, err := s.GetRun(ctx, id); !errors.Is(err, sql.ErrNoRows) {
@@ -215,7 +219,7 @@ func exerciseTransactions(t *testing.T, s *tl.Scheduler, x *sqlx.DB, orm *gorm.D
 		if !ok {
 			return errors.New("expected database/sql transaction")
 		}
-		_, err := s.EnqueueTx(ctx, raw, req)
+		_, err := s.EnqueueTx(ctx, tl.SQLTx(raw), req)
 		return err
 	})
 	must(t, err)

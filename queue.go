@@ -43,14 +43,14 @@ func (s *Scheduler) Enqueue(ctx context.Context, req Request) (string, error) {
 // MySQL requires READ COMMITTED or stronger to avoid dirty reads.
 // Enqueue near commit: concurrent inserts invisible to a MySQL snapshot
 // can require a row lock until the caller ends the transaction.
-func (s *Scheduler) EnqueueTx(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
+func (s *Scheduler) EnqueueTx(ctx context.Context, tx Tx, req Request) (string, error) {
 	if tx == nil {
 		return "", errors.New("ticklease: nil transaction")
 	}
 	return s.enqueue(ctx, tx, req)
 }
 
-func (s *Scheduler) enqueue(ctx context.Context, tx *sql.Tx, req Request) (string, error) {
+func (s *Scheduler) enqueue(ctx context.Context, tx Tx, req Request) (string, error) {
 	s.mu.RLock()
 	d, ok := s.jobs[req.Job]
 	s.mu.RUnlock()
@@ -116,11 +116,11 @@ func (s session) insert(ctx context.Context, r pendingRun) (sql.Result, error) {
 	if r.source == oneShot {
 		query += s.keepExisting("id")
 	}
-	return s.exec(ctx, query,
+	return s.exec(ctx, query+s.hint(),
 		r.id, r.name, ms, r.source, r.payload, StatusPending, ms, r.maxAttempts, r.retryMS, r.timeoutMS)
 }
 
-func (db store) enqueue(ctx context.Context, tx *sql.Tx, r pendingRun) (string, error) {
+func (db store) enqueue(ctx context.Context, tx Tx, r pendingRun) (string, error) {
 	q := db.session
 	if tx != nil {
 		q = db.in(tx)
@@ -140,7 +140,7 @@ func (db store) enqueue(ctx context.Context, tx *sql.Tx, r pendingRun) (string, 
 	// An upsert on an existing MySQL row would hold an exclusive lock
 	// until commit and could prevent a running job from renewing its lease.
 	// The request fields are immutable, so a visible match needs no lock.
-	if db.dialect == MySQL && tx != nil {
+	if db.dialect == mysql && tx != nil {
 		if existing, err := match(query); !errors.Is(err, sql.ErrNoRows) {
 			return existing, err
 		}
@@ -151,7 +151,7 @@ func (db store) enqueue(ctx context.Context, tx *sql.Tx, r pendingRun) (string, 
 	}
 	// Read in a separate statement: a concurrent insert that caused a
 	// PostgreSQL conflict might not be visible in the INSERT's snapshot.
-	if db.dialect == Postgres {
+	if db.dialect == postgres {
 		n, err := res.RowsAffected()
 		if err != nil {
 			return "", err

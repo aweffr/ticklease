@@ -3,7 +3,8 @@ module github.com/aweffr/ticklease/examples/web
 go 1.25.0
 
 require (
-	github.com/aweffr/ticklease v0.0.0
+	github.com/aweffr/ticklease v1.3.0
+	github.com/aweffr/ticklease/drivers/postgres v1.3.0
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-sql-driver/mysql v1.11.0
@@ -54,3 +55,5 @@ require (
 )
 
 replace github.com/aweffr/ticklease => ../..
+
+replace github.com/aweffr/ticklease/drivers/postgres => ../../drivers/postgres

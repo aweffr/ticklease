@@ -108,6 +108,7 @@ func (tx transaction) ensureSchedule(ctx context.Context, d definition) error {
 	if err != nil {
 		return err
 	}
+	previous := next
 	changed := stored != d.rule
 	if version == d.version && changed {
 		return fmt.Errorf("%w at version %d: stored %q in %s, requested %q in %s", ErrScheduleConflict, version, stored.spec, stored.zone, d.spec, d.zone)
@@ -130,7 +131,11 @@ func (tx transaction) ensureSchedule(ctx context.Context, d definition) error {
 			next = at.UnixMilli()
 		}
 	}
-	return tx.updateOne(ctx, `UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`, d.spec, d.zone, d.version, next, d.name)
+	query := `UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`
+	if version == 0 || next < previous {
+		query += tx.hint()
+	}
+	return tx.updateOne(ctx, query, d.spec, d.zone, d.version, next, d.name)
 }
 
 type dueSchedule struct {

@@ -13,18 +13,18 @@ import (
 )
 
 // Run this in each replica after a deployment has called Scheduler.Migrate.
-// The application registers the driver with import _ "github.com/jackc/pgx/v5/stdlib".
+// The application registers the driver with import _ "github.com/go-sql-driver/mysql".
 func ExampleScheduler_Run() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	db, err := sql.Open("pgx", os.Getenv("POSTGRES_DSN"))
+	db, err := sql.Open("mysql", os.Getenv("MYSQL_DSN"))
 	if err != nil {
 		slog.Error("open database", "error", err)
 		return
 	}
 	defer db.Close()
 
-	s, err := ticklease.New(db, ticklease.Postgres, ticklease.Config{PollInterval: 500 * time.Millisecond})
+	s, err := ticklease.New(ticklease.MySQL(db), ticklease.Config{PollInterval: 500 * time.Millisecond})
 	if err != nil {
 		slog.Error("configure scheduler", "error", err)
 		return
@@ -56,7 +56,7 @@ func ExampleScheduler_EnqueueTx() {
 		return
 	}
 	defer db.Close()
-	s, err := ticklease.New(db, ticklease.MySQL, ticklease.Config{})
+	s, err := ticklease.New(ticklease.MySQL(db), ticklease.Config{})
 	if err != nil {
 		slog.Error("configure scheduler", "error", err)
 		return
@@ -84,7 +84,7 @@ func ExampleScheduler_EnqueueTx() {
 			return "", err
 		}
 		// Each order has one expiry job keyed by its ID.
-		runID, err := s.EnqueueTx(ctx, tx, ticklease.Request{Job: "order.expire", Key: id, At: expiresAt, Payload: []byte(id)})
+		runID, err := s.EnqueueTx(ctx, ticklease.SQLTx(tx), ticklease.Request{Job: "order.expire", Key: id, At: expiresAt, Payload: []byte(id)})
 		if err != nil {
 			return "", err
 		}

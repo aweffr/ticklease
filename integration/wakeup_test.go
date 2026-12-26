@@ -18,7 +18,7 @@ func wakeup(t *testing.T, f fixture) {
 	release := make(chan struct{})
 	var active atomic.Int32
 	var overlap atomic.Bool
-	s, err := tl.New(f.db, f.dialect, tl.Config{Concurrency: 1, PollInterval: time.Hour})
+	s, err := tl.New(f.source(f.db), tl.Config{Concurrency: 1, PollInterval: time.Hour})
 	check(t, err)
 	check(t, s.Register(tl.Job{Name: f.name, Handler: func(ctx context.Context, j tl.Task) error {
 		n := active.Add(1)
@@ -94,7 +94,7 @@ func wakeup(t *testing.T, f fixture) {
 
 func burst(t *testing.T, f fixture) {
 	times := make(chan time.Time, 12)
-	s, err := tl.New(f.db, f.dialect, tl.Config{})
+	s, err := tl.New(f.source(f.db), tl.Config{})
 	check(t, err)
 	check(t, s.Register(tl.Job{Name: f.name, Handler: func(context.Context, tl.Task) error {
 		times <- time.Now()
