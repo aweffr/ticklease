@@ -249,3 +249,64 @@ func staleCalendar(t *testing.T, f fixture) {
 		t.Fatal("expected one catch-up run", runs)
 	}
 }
+
+func maxLateness(t *testing.T, f fixture) {
+	ctx := t.Context()
+	job := tl.Job{Name: f.name, Cron: "@every 1h", Handler: func(context.Context, tl.Task) error { return nil }}
+	start(t, f.node(t, "init", job))()
+	cursor := f.schedule(t).next
+	job.CronMaxLateness = 5 * time.Minute
+	if err := f.node(t, "conflict", job).Start(ctx); !errors.Is(err, tl.ErrScheduleConflict) {
+		t.Fatalf("expected grace conflict: %v", err)
+	}
+	job.ScheduleVersion = 2
+	start(t, f.node(t, "update", job))()
+	if f.schedule(t).next != cursor {
+		t.Fatal("changing grace reset schedule phase")
+	}
+	// An older replica uses the stored grace. All missed times are stale.
+	expired := f.now(t).Add(-2*time.Hour - 10*time.Minute)
+	f.setNext(t, expired)
+	job.ScheduleVersion = 1
+	job.CronMaxLateness = 0
+	s := f.node(t, "older", job)
+	start(t, s)
+	eventually(t, func() bool { return f.schedule(t).next == expired.Add(3*time.Hour).UnixMilli() })
+	runs, err := s.Runs(ctx, f.name, 10)
+	check(t, err)
+	if len(runs) != 0 {
+		t.Fatal("skipped time created a run", runs)
+	}
+	// Simulate a clock or database interruption with one eligible instant.
+	recent := f.now(t).Add(-2*time.Hour - time.Minute)
+	f.setNext(t, recent)
+	eventually(t, func() bool {
+		runs, err = s.Runs(ctx, f.name, 10)
+		check(t, err)
+		return len(runs) > 0 && runs[0].Status == tl.StatusSucceeded
+	})
+	if len(runs) != 1 || !runs[0].ScheduledAt.Equal(recent.Add(2*time.Hour)) || f.schedule(t).next != recent.Add(3*time.Hour).UnixMilli() {
+		t.Fatal("wrong coalescing or phase", runs)
+	}
+}
+
+func migrateLateness(t *testing.T, f fixture) {
+	ctx := t.Context()
+	prefix := "upgrade_" + strings.TrimPrefix(f.name, "test-")
+	s, err := tl.New(f.source(f.db), tl.Config{TablePrefix: prefix})
+	check(t, err)
+	check(t, s.Migrate(ctx))
+	defer f.db.Exec(fmt.Sprintf("DROP TABLE %[1]s_tl_attempts, %[1]s_tl_runs, %[1]s_tl_schedules", prefix))
+	table := prefix + "_tl_schedules"
+	_, err = f.db.ExecContext(ctx, "ALTER TABLE "+table+" DROP COLUMN max_late_ms")
+	check(t, err)
+	_, err = f.db.ExecContext(ctx, "INSERT INTO "+table+" (name,spec,zone_name,schedule_version,next_ms,active_run) VALUES ('before','@hourly','UTC',2,123,'active')")
+	check(t, err)
+	check(t, s.Migrate(ctx))
+	check(t, s.Migrate(ctx))
+	var count int
+	check(t, f.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE max_late_ms=0 AND next_ms=123 AND active_run='active' AND schedule_version=2").Scan(&count))
+	if count != 1 {
+		t.Fatal("migration changed existing schedule")
+	}
+}

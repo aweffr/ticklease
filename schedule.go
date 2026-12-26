@@ -11,9 +11,10 @@ import (
 	"github.com/aweffr/ticklease/internal/cron"
 )
 
-// A version can change without changing either field of the rule.
+// A version can change without changing the rule.
 type rule struct {
 	spec, zone string
+	maxLateMS  int64
 }
 
 type calendar struct {
@@ -103,20 +104,20 @@ func (tx transaction) ensureSchedule(ctx context.Context, d definition) error {
 	}
 	var stored rule
 	var version, next int64
-	err := tx.row(ctx, `SELECT spec,zone_name,schedule_version,next_ms
- FROM tl_schedules WHERE name=? FOR UPDATE`, d.name).Scan(&stored.spec, &stored.zone, &version, &next)
+	err := tx.row(ctx, `SELECT spec,zone_name,max_late_ms,schedule_version,next_ms
+ FROM tl_schedules WHERE name=? FOR UPDATE`, d.name).Scan(&stored.spec, &stored.zone, &stored.maxLateMS, &version, &next)
 	if err != nil {
 		return err
 	}
 	previous := next
 	changed := stored != d.rule
 	if version == d.version && changed {
-		return fmt.Errorf("%w at version %d: stored %q in %s, requested %q in %s", ErrScheduleConflict, version, stored.spec, stored.zone, d.spec, d.zone)
+		return fmt.Errorf("%w at version %d: stored %q in %s (%dms grace), requested %q in %s (%dms grace)", ErrScheduleConflict, version, stored.spec, stored.zone, stored.maxLateMS, d.spec, d.zone, d.maxLateMS)
 	}
 	if version >= d.version {
 		return nil
 	}
-	if version == 0 || changed {
+	if version == 0 || stored.spec != d.spec || stored.zone != d.zone {
 		// Take time after acquiring the lock. Preserve one overdue occurrence
 		// and any active run, including retries, through a schedule change.
 		now, err := tx.nowMillis(ctx)
@@ -131,11 +132,11 @@ func (tx transaction) ensureSchedule(ctx context.Context, d definition) error {
 			next = at.UnixMilli()
 		}
 	}
-	query := `UPDATE tl_schedules SET spec=?,zone_name=?,schedule_version=?,next_ms=? WHERE name=?`
+	query := `UPDATE tl_schedules SET spec=?,zone_name=?,max_late_ms=?,schedule_version=?,next_ms=? WHERE name=?`
 	if version == 0 || next < previous {
 		query += tx.hint()
 	}
-	return tx.updateOne(ctx, query, d.spec, d.zone, d.version, next, d.name)
+	return tx.updateOne(ctx, query, d.spec, d.zone, d.maxLateMS, d.version, next, d.name)
 }
 
 type dueSchedule struct {
@@ -148,13 +149,13 @@ func (s *Scheduler) dueSchedules(ctx context.Context, names []string) ([]dueSche
 	in, args := filter(names)
 	read, cancel := s.operation(ctx)
 	defer cancel()
-	return queryAll(read, s.db, scanDueSchedule, `SELECT name,spec,zone_name,schedule_version,next_ms,@now_ms FROM tl_schedules
+	return queryAll(read, s.db, scanDueSchedule, `SELECT name,spec,zone_name,max_late_ms,schedule_version,next_ms,@now_ms FROM tl_schedules
  WHERE active_run='' AND name IN `+in+` AND next_ms<=@now_ms ORDER BY next_ms,name LIMIT ?`, append(args, batchSize)...)
 }
 
 func scanDueSchedule(row scanner) (dueSchedule, error) {
 	var d dueSchedule
-	err := row.Scan(&d.name, &d.spec, &d.zone, &d.version, &d.at, &d.now)
+	err := row.Scan(&d.name, &d.spec, &d.zone, &d.maxLateMS, &d.version, &d.at, &d.now)
 	return d, err
 }
 
@@ -168,20 +169,55 @@ func (s *Scheduler) fire(ctx context.Context, due dueSchedule) error {
 			return err
 		}
 	}
-	// Coalesce missed occurrences into the oldest outstanding occurrence.
-	next := cal.advance(due.at, time.UnixMilli(due.now).UTC())
-	if next.IsZero() || next.UnixMilli() <= due.at {
-		return errors.New("no later occurrence")
+	at, next, err := cal.occurrence(due.at, due.now)
+	if err != nil {
+		return err
 	}
-	r := s.newRun(d, cronOccurrence, strconv.FormatInt(due.at, 10), time.UnixMilli(due.at))
+	var r pendingRun
+	if at <= due.now {
+		r = s.newRun(d, cronOccurrence, strconv.FormatInt(at, 10), time.UnixMilli(at))
+	}
 	return s.candidateTx(ctx, func(ctx context.Context, tx transaction) error {
-		err := tx.updateOne(ctx, `UPDATE tl_schedules SET next_ms=?, active_run=?
- WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`,
-			next.UnixMilli(), r.id, due.name, due.version, due.at)
-		if err != nil {
+		// Always compare the original cursor. A skip advances it without
+		// creating a run, an attempt, or a notification.
+		query := `UPDATE tl_schedules SET next_ms=?, active_run=?
+ WHERE name=? AND schedule_version=? AND next_ms=? AND next_ms<=@now_ms AND active_run=''`
+		args := []any{next, r.id, due.name, due.version, due.at}
+		if r.id != "" && due.maxLateMS > 0 {
+			// A slow batch may have used up the remaining grace. Re-evaluate
+			// on the next scan instead of creating an already stale occurrence.
+			query += " AND @now_ms<=?"
+			args = append(args, at+due.maxLateMS)
+		}
+		if err := tx.updateOne(ctx, query, args...); err != nil {
 			return err
 		}
-		_, err = tx.insert(ctx, r)
+		if r.id == "" {
+			return nil
+		}
+		_, err := tx.insert(ctx, r)
 		return err
 	})
+}
+
+// occurrence returns the first instant inside the inclusive grace window
+// and the cursor after coalescing. If both are in the future, skip this run.
+func (c calendar) occurrence(cursor, now int64) (int64, int64, error) {
+	at := cursor
+	if c.maxLateMS > 0 && cursor < now-c.maxLateMS {
+		// advance is exclusive. Subtract one storage tick to include the boundary.
+		first := c.advance(cursor, time.UnixMilli(now-c.maxLateMS-1))
+		if first.IsZero() || first.UnixMilli() <= cursor {
+			return 0, 0, errors.New("no later occurrence")
+		}
+		at = first.UnixMilli()
+		if at > now {
+			return at, at, nil
+		}
+	}
+	next := c.advance(at, time.UnixMilli(now))
+	if next.IsZero() || next.UnixMilli() <= now {
+		return 0, 0, errors.New("no later occurrence")
+	}
+	return at, next.UnixMilli(), nil
 }

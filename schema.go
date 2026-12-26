@@ -26,6 +26,7 @@ func schema() []table {
 				{"zone_name", "VARCHAR(128) NOT NULL"},
 				{"schedule_version", "BIGINT NOT NULL"},
 				{"next_ms", "BIGINT NOT NULL"},
+				{"max_late_ms", "BIGINT NOT NULL DEFAULT 0"},
 				{"active_run", "VARCHAR(64) NOT NULL"},
 			},
 			key:     "name",
@@ -71,7 +72,7 @@ func schema() []table {
 	}
 }
 
-// Migrate creates missing tables and indexes for a new installation.
+// Migrate creates missing tables and indexes and upgrades the schedule cursor.
 // Run it as a deployment step before starting replicas. It never drops data.
 func (s *Scheduler) Migrate(ctx context.Context) error {
 	for _, t := range schema() {
@@ -90,6 +91,24 @@ func (s *Scheduler) Migrate(ctx context.Context) error {
 		ddl := "CREATE TABLE IF NOT EXISTS " + t.name + " (" + strings.Join(parts, ", ") + ")" + options
 		if _, err := s.db.exec(ctx, ddl); err != nil {
 			return fmt.Errorf("ticklease: create %s: %w", t.name, err)
+		}
+		if t.name == "tl_schedules" {
+			// Avoid SELECT * here: pgx caches result shapes across repeated migrations.
+			query := `SELECT COUNT(*) FROM information_schema.columns
+ WHERE table_schema=DATABASE() AND table_name='tl_schedules' AND column_name='max_late_ms'`
+			if s.db.dialect == postgres {
+				query = `SELECT COUNT(*) FROM pg_catalog.pg_attribute
+ WHERE attrelid='tl_schedules'::regclass AND attname='max_late_ms' AND NOT attisdropped`
+			}
+			var found int
+			if err := s.db.row(ctx, query).Scan(&found); err != nil {
+				return err
+			}
+			if found == 0 {
+				if _, err := s.db.exec(ctx, "ALTER TABLE tl_schedules ADD COLUMN max_late_ms BIGINT NOT NULL DEFAULT 0"); err != nil {
+					return fmt.Errorf("ticklease: add max_late_ms: %w", err)
+				}
+			}
 		}
 		if s.db.dialect == postgres {
 			for _, idx := range t.indexes {

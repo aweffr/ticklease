@@ -166,6 +166,9 @@ func TestPostgresFaults(t *testing.T) {
 		var logs strings.Builder
 		cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 		s := node(t, job)
+		for name, limit := range map[string]time.Duration{"always": 0, "fresh": 500 * time.Millisecond} {
+			check(t, s.Register(tl.Job{Name: name, Cron: "@every 1h", CronMaxLateness: limit, Handler: job.Handler}))
+		}
 		stop := start(t, s)
 		healthy := func() bool { return s.Stats().NotifyState == tl.NotifyHealthy }
 		eventually(t, healthy)
@@ -176,6 +179,12 @@ func TestPostgresFaults(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("no first claim")
 		}
+		// Set identical due times inside the outage, one with a grace limit.
+		clock, err := s.Now(ctx)
+		check(t, err)
+		at := clock.Add(time.Second).UnixMilli()
+		_, err = db.ExecContext(ctx, "UPDATE tl_schedules SET next_ms=$1 WHERE name IN ('always','fresh')", at)
+		check(t, err)
 		down := time.Now()
 		run("pg_ctl", "-D", data, "-w", "-m", "immediate", "stop")
 		eventually(t, func() bool { return !healthy() })
@@ -194,6 +203,19 @@ func TestPostgresFaults(t *testing.T) {
 		up()
 		restart := time.Now()
 		finished(t, s, id, "succeeded", "expired", "succeeded")
+		eventually(t, func() bool {
+			var advanced int
+			check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM tl_schedules WHERE name IN ('always','fresh') AND next_ms=$1", at+time.Hour.Milliseconds()).Scan(&advanced))
+			return advanced == 2
+		})
+		for name, want := range map[string]int{"fresh": 0, "always": 1} {
+			list, e := s.Runs(ctx, name, 10)
+			check(t, e)
+			if len(list) != want || (want == 1 && list[0].ScheduledAt.UnixMilli() != at) {
+				t.Fatalf("unexpected recovery for %s: %+v", name, list)
+			}
+			t.Logf("Cron %s after restart: %d runs", name, len(list))
+		}
 		runs, err := s.Runs(ctx, job.Name, 10)
 		check(t, err)
 		if len(runs) != 1 {

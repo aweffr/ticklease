@@ -189,3 +189,39 @@ func TestCanceledStart(t *testing.T) {
 		t.Fatal("second Start succeeded")
 	}
 }
+
+func TestCronMaxLateness(t *testing.T) {
+	now := time.Date(2026, 1, 5, 10, 5, 15, 0, time.UTC)
+	cursor := now.Add(-5*time.Minute - 15*time.Second)
+	for _, spec := range []string{"@every 1m", "* * * * *"} {
+		for _, tc := range []struct {
+			grace time.Duration
+			want  time.Time
+		}{
+			{0, cursor},
+			{15*time.Second - time.Millisecond, cursor.Add(6 * time.Minute)},
+			{15 * time.Second, cursor.Add(5 * time.Minute)},
+			{15*time.Second + time.Millisecond, cursor.Add(5 * time.Minute)},
+			{75 * time.Second, cursor.Add(4 * time.Minute)},
+		} {
+			c, err := compileCalendar("test", rule{spec: spec, maxLateMS: tc.grace.Milliseconds()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at, next, err := c.occurrence(cursor.UnixMilli(), now.UnixMilli())
+			if err != nil || at != tc.want.UnixMilli() || next != cursor.Add(6*time.Minute).UnixMilli() {
+				t.Fatalf("%s %s: at=%v next=%v err=%v", spec, tc.grace, time.UnixMilli(at), time.UnixMilli(next), err)
+			}
+		}
+	}
+	s, _ := New(MySQL(new(sql.DB)), Config{})
+	for _, job := range []Job{
+		{Name: "negative", Handler: noop, Cron: "@hourly", CronMaxLateness: -time.Second},
+		{Name: "precision", Handler: noop, Cron: "@hourly", CronMaxLateness: time.Microsecond},
+		{Name: "no-cron", Handler: noop, CronMaxLateness: time.Minute},
+	} {
+		if err := s.Register(job); err == nil {
+			t.Fatal("accepted", job.Name)
+		}
+	}
+}

@@ -79,6 +79,8 @@ func TestDatabases(t *testing.T) {
 			run("incomplete_schema", incompleteSchema)
 			run("cron", cron)
 			run("schedule_versions", versionedSchedule)
+			run("max_lateness", maxLateness)
+			run("migrate_lateness", migrateLateness)
 			run("rolling_schedule", rollingSchedule)
 			run("stale_calendar", staleCalendar)
 			run("failure_policy", retries)

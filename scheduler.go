@@ -52,8 +52,11 @@ type Job struct {
 	Name            string // Unique across jobs sharing a database.
 	Cron            string // Five fields or a descriptor. Leave empty for one-shot jobs.
 	TimeZone        string // IANA time zone, defaults to UTC.
-	ScheduleVersion int64  // Defaults to 1. Increase to change Cron or TimeZone, including rollback.
-	MaxAttempts     int    // Includes crashed claims. Set to 1 to disable retries.
+	ScheduleVersion int64  // Defaults to 1. Increase to change Cron, TimeZone or CronMaxLateness.
+	// CronMaxLateness skips unmaterialized occurrences older than this
+	// duration. Zero coalesces all missed times into the earliest one.
+	CronMaxLateness time.Duration
+	MaxAttempts     int // Includes crashed claims. Set to 1 to disable retries.
 	RetryDelay      time.Duration
 	Timeout         time.Duration
 	// Handler must honor cancellation. Return nil on success, Permanent(err)
@@ -198,10 +201,12 @@ func (s *Scheduler) Register(j Job) error {
 		return fmt.Errorf("ticklease: Timeout for %q must be at least 1ms", j.Name)
 	case j.RetryDelay < time.Millisecond:
 		return fmt.Errorf("ticklease: RetryDelay for %q must be at least 1ms", j.Name)
+	case j.CronMaxLateness < 0 || j.CronMaxLateness%time.Millisecond != 0 || (j.Cron == "" && j.CronMaxLateness != 0):
+		return errors.New("ticklease: CronMaxLateness requires Cron and nonnegative whole milliseconds")
 	case j.ScheduleVersion < 0:
 		return errors.New("ticklease: ScheduleVersion cannot be negative")
 	}
-	cal, err := compileCalendar(j.Name, rule{spec: j.Cron, zone: j.TimeZone})
+	cal, err := compileCalendar(j.Name, rule{spec: j.Cron, zone: j.TimeZone, maxLateMS: j.CronMaxLateness.Milliseconds()})
 	if err != nil {
 		return err
 	}
